@@ -5,11 +5,34 @@ export class AuthSessionError extends Error {
   }
 }
 
+// Keep session bearer token strictly in JavaScript memory (never in localStorage/sessionStorage)
+let inMemoryAccessToken: string | null = null;
+
+export function setMemoryAccessToken(token: string | null): void {
+  inMemoryAccessToken = token && token.trim() ? token.trim() : null;
+}
+
+export function getMemoryAccessToken(): string | null {
+  return inMemoryAccessToken;
+}
+
+export function hasMemoryAccessToken(): boolean {
+  return Boolean(inMemoryAccessToken);
+}
+
 export function getApiUrl(path: string): string {
   const cleanPath = path.startsWith('/') ? path : '/' + path;
+
+  // 1. Explicit API URL from environment variable (e.g. VITE_API_URL on Cloudflare Pages)
+  const envApiUrl = (import.meta as any).env?.VITE_API_URL;
+  if (envApiUrl && typeof envApiUrl === 'string' && envApiUrl.trim()) {
+    const trimmed = envApiUrl.trim().replace(/\/+$/, '');
+    return `${trimmed}${cleanPath}`;
+  }
+
+  // 2. Client on same origin (relative path)
   if (typeof window !== 'undefined') {
     const origin = window.location.origin;
-    // Only native wrappers without a local web/api server use the remote defaultBackendUrl
     const isNativeWrapper = origin.startsWith('capacitor://') || origin.startsWith('file://');
     if (!isNativeWrapper) {
       return cleanPath;
@@ -19,52 +42,76 @@ export function getApiUrl(path: string): string {
   return `${defaultBackendUrl}${cleanPath}`;
 }
 
-export async function apiFetch(path: string, options: RequestInit = {}, retries = 2): Promise<any> {
+export async function apiFetch(path: string, options: RequestInit = {}, retries = 3): Promise<any> {
   const url = getApiUrl(path);
+  const callerHeaders: Record<string, string> = {
+    ...((options.headers as Record<string, string>) || {}),
+  };
+
+  if (
+    inMemoryAccessToken &&
+    !callerHeaders['Authorization'] &&
+    !callerHeaders['authorization']
+  ) {
+    callerHeaders['Authorization'] = `Bearer ${inMemoryAccessToken}`;
+  }
+
   const finalOptions: RequestInit = {
+    cache: 'no-store',
     ...options,
     credentials: 'include' as RequestCredentials,
     headers: {
-      ...((options.headers as any) || {}),
+      ...callerHeaders,
       'Accept': 'application/json',
-      'X-Requested-With': 'XMLHttpRequest'
-    }
+      'X-Requested-With': 'XMLHttpRequest',
+    },
   };
-  
+
   try {
     const res = await fetch(url, finalOptions);
-    
+
     if (!res.ok) {
-      if (res.status === 429 && retries > 0) {
-        // Wait before retry on 429
-        await new Promise(r => setTimeout(r, 1200 * (3 - retries)));
+      if ((res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) && retries > 0) {
+        await new Promise((r) => setTimeout(r, 500 * (4 - retries)));
         return apiFetch(path, options, retries - 1);
       }
       let errorText = '';
       try {
         errorText = await res.text();
-      } catch (e) {
+      } catch {
         errorText = 'Could not read error response';
       }
-      
+
       if (errorText.includes('__cookie_check.html') || errorText.includes('<!doctype html>')) {
         if (retries > 0) {
-          await new Promise(r => setTimeout(r, 800));
+          await new Promise((r) => setTimeout(r, 800));
           return apiFetch(path, options, retries - 1);
         }
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('ais-auth-session-required'));
         }
         const isInIframe = typeof window !== 'undefined' && window.self !== window.top;
-        const msg = isInIframe 
-          ? 'Authentication session issue. Please open the app in a new tab using the icon at the top right to authorize your access.' 
+        const msg = isInIframe
+          ? 'Authentication session issue. Please open the app in a new tab using the icon at the top right to authorize your access.'
           : 'Authentication session expired. Please refresh the page or log in again.';
         throw new AuthSessionError(msg);
       }
-      
-      throw new Error(`Request failed with status ${res.status}: ${errorText}`);
+
+      if (res.status === 401 && !path.startsWith('/api/auth/')) {
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('mc-unauthorized'));
+        }
+      }
+
+      let cleanMessage = errorText;
+      try {
+        const parsedErr = JSON.parse(errorText);
+        if (parsedErr?.error) cleanMessage = parsedErr.error;
+      } catch {}
+
+      throw new Error(`Request failed with status ${res.status}: ${cleanMessage}`);
     }
-    
+
     const contentType = res.headers.get('content-type');
     if (contentType && contentType.includes('application/json')) {
       return await res.json();
@@ -72,15 +119,15 @@ export async function apiFetch(path: string, options: RequestInit = {}, retries 
       const text = await res.text();
       if (text.includes('__cookie_check.html') || text.includes('<!doctype html>')) {
         if (retries > 0) {
-          await new Promise(r => setTimeout(r, 800));
+          await new Promise((r) => setTimeout(r, 800));
           return apiFetch(path, options, retries - 1);
         }
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('ais-auth-session-required'));
         }
         const isInIframe = typeof window !== 'undefined' && window.self !== window.top;
-        const msg = isInIframe 
-          ? 'Authentication session issue. Please open the app in a new tab using the icon at the top right to authorize your access.' 
+        const msg = isInIframe
+          ? 'Authentication session issue. Please open the app in a new tab using the icon at the top right to authorize your access.'
           : 'Authentication session expired. Please refresh the page or log in again.';
         throw new AuthSessionError(msg);
       }
@@ -90,8 +137,15 @@ export async function apiFetch(path: string, options: RequestInit = {}, retries 
     if (err.name === 'AuthSessionError') {
       throw err;
     }
-    if (err.message && err.message.includes('429') && retries > 0) {
-      await new Promise(r => setTimeout(r, 1500));
+    const isTransient =
+      err?.name === 'TypeError' ||
+      err?.message?.includes('Failed to fetch') ||
+      err?.message?.includes('NetworkError') ||
+      err?.message?.includes('Load failed') ||
+      err?.message?.includes('429');
+
+    if (isTransient && retries > 0) {
+      await new Promise((r) => setTimeout(r, 450 * (4 - retries)));
       return apiFetch(path, options, retries - 1);
     }
     throw err;

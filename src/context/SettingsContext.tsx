@@ -36,16 +36,17 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [dashboardOffsets, setDashboardOffsets] = useState<any>({});
 
   useEffect(() => {
+    if (!user) return;
     const unsub = safeDocSnapshot(doc(mainDb, 'settings', 'system'), (docSnap) => {
       if (docSnap.exists()) {
         setEnableDeletion(!!docSnap.data().enableDeletion);
         setEnableDashboardEdit(!!docSnap.data().enableDashboardEdit);
         setEnableBillEdit(!!docSnap.data().enableBillEdit);
-        setDashboardOffsets(docSnap.data().dashboardOffsets || 0);
+        setDashboardOffsets(docSnap.data().dashboardOffsets || {});
       }
     });
     return unsub;
-  }, []);
+  }, [user]);
 
   const toggleDashboardEdit = async () => {
     if (user?.role !== 'super_admin') return;

@@ -1,4 +1,4 @@
-import { UsersRound, Plus, Trash2, Edit2, Printer, X, Receipt } from 'lucide-react';
+import { UsersRound, Plus, Trash2, Edit2, Edit3, Sliders, Printer, X, Receipt, Check } from 'lucide-react';
 import { format } from 'date-fns';
 import { useAuth } from '../context/AuthContext';
 import { useBranch } from '../context/BranchContext';
@@ -41,6 +41,9 @@ export function Employees() {
   // Advance Modal State
   const [showAdvanceModal, setShowAdvanceModal] = useState(false);
   const [advanceEmp, setAdvanceEmp] = useState<Employee | null>(null);
+  const [advanceModalTab, setAdvanceModalTab] = useState<'issue' | 'edit'>('issue');
+  const [inlineEditAdvanceAmount, setInlineEditAdvanceAmount] = useState('');
+  const [inlineEditAdvanceReason, setInlineEditAdvanceReason] = useState('');
   const [advanceAmount, setAdvanceAmount] = useState('');
   const [advanceDesc, setAdvanceDesc] = useState('');
   const [advanceDate, setAdvanceDate] = useState(format(new Date(), 'yyyy-MM-dd'));
@@ -48,6 +51,14 @@ export function Employees() {
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [currentPrintRecord, setCurrentPrintRecord] = useState<any>(null);
   const [showSlipPreviewModal, setShowSlipPreviewModal] = useState(false);
+
+  // Manual Edit Advance State (کم یا زیادہ ایڈوانس درست کرنے کیلئے)
+  const [showEditAdvanceModal, setShowEditAdvanceModal] = useState(false);
+  const [editAdvanceEmp, setEditAdvanceEmp] = useState<Employee | null>(null);
+  const [manualAdvanceAmount, setManualAdvanceAmount] = useState('');
+  const [manualAdvanceReason, setManualAdvanceReason] = useState('');
+  const [manualAdvanceDate, setManualAdvanceDate] = useState(format(new Date(), 'yyyy-MM-dd'));
+  const [isUpdatingAdvance, setIsUpdatingAdvance] = useState(false);
 
   // Form State
   const [name, setName] = useState('');
@@ -376,6 +387,261 @@ export function Employees() {
     }
   };
 
+  const getEmpCurrentAdvance = (emp: Employee) => {
+    if (emp.advanceBalance !== undefined && emp.advanceBalance !== null) {
+      return Number(emp.advanceBalance) || 0;
+    }
+    const pInfo = getEmployeePayrollInfo(emp);
+    return Number(pInfo.totalAdvanceTaken) || 0;
+  };
+
+  const openEditAdvanceModal = (emp: Employee) => {
+    setEditAdvanceEmp(emp);
+    const currentAdv = getEmpCurrentAdvance(emp);
+    setManualAdvanceAmount(String(currentAdv));
+    setManualAdvanceReason('');
+    setManualAdvanceDate(format(new Date(), 'yyyy-MM-dd'));
+    setShowEditAdvanceModal(true);
+  };
+
+  const handleSaveManualAdvance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editAdvanceEmp) return;
+    setIsUpdatingAdvance(true);
+    try {
+      const newAdvAmount = Math.max(0, Number(manualAdvanceAmount) || 0);
+      const oldAdvAmount = getEmpCurrentAdvance(editAdvanceEmp);
+      const diff = newAdvAmount - oldAdvAmount;
+      const dateVal = new Date(manualAdvanceDate).getTime();
+      const reasonText = manualAdvanceReason.trim() ? ` (${manualAdvanceReason.trim()})` : '';
+
+      // 1. Update employee advanceBalance in database
+      await updateDoc(doc(db, 'employees', editAdvanceEmp.id), {
+        advanceBalance: newAdvAmount,
+        updatedAt: Timestamp.now()
+      });
+
+      // Update local state for immediate UI reflection
+      setEmployees(prev => prev.map(emp => emp.id === editAdvanceEmp.id ? { ...emp, advanceBalance: newAdvAmount } : emp));
+
+      if (advanceEmp?.id === editAdvanceEmp.id) {
+        setAdvanceEmp(prev => prev ? { ...prev, advanceBalance: newAdvAmount } : null);
+      }
+
+      // 2. Record ledger adjustment entry if there was an actual change
+      if (diff !== 0) {
+        const isIncrease = diff > 0;
+        const changeAmt = Math.abs(diff);
+        const desc = isIncrease
+          ? `Manual Advance Adjustment (Increase): Rs ${oldAdvAmount.toLocaleString()} ➔ Rs ${newAdvAmount.toLocaleString()} (+Rs ${changeAmt.toLocaleString()})${reasonText}`
+          : `Manual Advance Adjustment (Decrease): Rs ${oldAdvAmount.toLocaleString()} ➔ Rs ${newAdvAmount.toLocaleString()} (-Rs ${changeAmt.toLocaleString()})${reasonText}`;
+
+        const ledgerDoc = await addDoc(collection(db, 'ledger'), {
+          branchId: editAdvanceEmp.branchId,
+          employeeId: editAdvanceEmp.id,
+          date: dateVal,
+          description: desc,
+          category: 'Adjustment',
+          type: isIncrease ? 'OUT' : 'IN',
+          amount: changeAmt,
+          previousAdvance: oldAdvAmount,
+          totalAdvance: newAdvAmount,
+          reference: 'Advance',
+          createdAt: Timestamp.now(),
+          tenantId: user?.tenantId || user?.uid
+        });
+
+        // Add to advanceLedgerRecords locally
+        setAdvanceLedgerRecords(prev => [
+          {
+            id: ledgerDoc.id,
+            branchId: editAdvanceEmp.branchId,
+            employeeId: editAdvanceEmp.id,
+            date: dateVal,
+            description: desc,
+            category: 'Adjustment',
+            type: isIncrease ? 'OUT' : 'IN',
+            amount: changeAmt,
+            previousAdvance: oldAdvAmount,
+            totalAdvance: newAdvAmount,
+            reference: 'Advance'
+          },
+          ...prev
+        ]);
+
+        if (advanceEmp?.id === editAdvanceEmp.id) {
+          setAdvanceHistory(prev => [
+            {
+              id: ledgerDoc.id,
+              date: dateVal,
+              type: isIncrease ? 'issue' : 'return',
+              amount: changeAmt,
+              previousAdvance: oldAdvAmount,
+              totalAdvance: newAdvAmount,
+              desc: desc,
+              refId: ledgerDoc.id
+            },
+            ...prev
+          ]);
+        }
+      }
+
+      setShowEditAdvanceModal(false);
+      setEditAdvanceEmp(null);
+    } catch (err: any) {
+      alert("Error updating advance: " + err.message);
+    } finally {
+      setIsUpdatingAdvance(false);
+    }
+  };
+
+  const handleSaveInlineEditAdvance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!advanceEmp) return;
+    setIsUpdatingAdvance(true);
+    try {
+      const newAdvAmount = Math.max(0, Number(inlineEditAdvanceAmount) || 0);
+      const oldAdvAmount = getEmpCurrentAdvance(advanceEmp);
+      const diff = newAdvAmount - oldAdvAmount;
+      const dateVal = new Date(advanceDate).getTime();
+      const reasonText = inlineEditAdvanceReason.trim() ? ` (${inlineEditAdvanceReason.trim()})` : '';
+
+      // 1. Update employee doc
+      await updateDoc(doc(db, 'employees', advanceEmp.id), {
+        advanceBalance: newAdvAmount,
+        updatedAt: Timestamp.now()
+      });
+
+      // 2. Update local state
+      setEmployees(prev => prev.map(e => e.id === advanceEmp.id ? { ...e, advanceBalance: newAdvAmount } : e));
+      setAdvanceEmp({ ...advanceEmp, advanceBalance: newAdvAmount });
+
+      // 3. Add adjustment ledger entry if diff !== 0
+      if (diff !== 0) {
+        const isIncrease = diff > 0;
+        const changeAmt = Math.abs(diff);
+        const desc = isIncrease
+          ? `Manual Advance Adjustment (Increase): Rs ${oldAdvAmount.toLocaleString()} ➔ Rs ${newAdvAmount.toLocaleString()} (+Rs ${changeAmt.toLocaleString()})${reasonText}`
+          : `Manual Advance Adjustment (Decrease): Rs ${oldAdvAmount.toLocaleString()} ➔ Rs ${newAdvAmount.toLocaleString()} (-Rs ${changeAmt.toLocaleString()})${reasonText}`;
+
+        const ledgerDoc = await addDoc(collection(db, 'ledger'), {
+          branchId: advanceEmp.branchId,
+          employeeId: advanceEmp.id,
+          date: dateVal,
+          description: desc,
+          category: 'Adjustment',
+          type: isIncrease ? 'OUT' : 'IN',
+          amount: changeAmt,
+          previousAdvance: oldAdvAmount,
+          totalAdvance: newAdvAmount,
+          reference: 'Advance',
+          createdAt: Timestamp.now(),
+          tenantId: user?.tenantId || user?.uid
+        });
+
+        setAdvanceLedgerRecords(prev => [
+          {
+            id: ledgerDoc.id,
+            branchId: advanceEmp.branchId,
+            employeeId: advanceEmp.id,
+            date: dateVal,
+            description: desc,
+            category: 'Adjustment',
+            type: isIncrease ? 'OUT' : 'IN',
+            amount: changeAmt,
+            previousAdvance: oldAdvAmount,
+            totalAdvance: newAdvAmount,
+            reference: 'Advance'
+          },
+          ...prev
+        ]);
+
+        setAdvanceHistory(prev => [
+          {
+            id: ledgerDoc.id,
+            date: dateVal,
+            type: isIncrease ? 'issue' : 'return',
+            amount: changeAmt,
+            previousAdvance: oldAdvAmount,
+            totalAdvance: newAdvAmount,
+            desc: desc,
+            refId: ledgerDoc.id
+          },
+          ...prev
+        ]);
+      }
+
+      setAdvanceModalTab('issue');
+      alert(`Advance successfully updated to Rs ${newAdvAmount.toLocaleString()}!`);
+    } catch (err: any) {
+      alert("Error updating advance: " + err.message);
+    } finally {
+      setIsUpdatingAdvance(false);
+    }
+  };
+
+  const handleEditHistoryAdvanceRecord = async (record: any) => {
+    if (!advanceEmp) return;
+    const currentAmt = Number(record.amount) || 0;
+    const newAmtStr = window.prompt(
+      `Edit Advance Amount (ایڈوانس رقم درست کریں):\nورکر: ${advanceEmp.name}\nموجودہ انٹری: Rs ${currentAmt.toLocaleString()}\n\nنیا ایڈوانس درج کریں (Enter new amount):`,
+      String(currentAmt)
+    );
+    if (newAmtStr === null) return;
+    const newAmt = Number(newAmtStr);
+    if (isNaN(newAmt) || newAmt < 0) {
+      alert("براہ کرم درست مثبت نمبر درج کریں۔");
+      return;
+    }
+    const diff = newAmt - currentAmt;
+    if (diff === 0) return;
+
+    try {
+      await updateDoc(doc(db, 'ledger', record.refId), {
+        amount: newAmt,
+        updatedAt: Timestamp.now()
+      });
+
+      const currentBal = getEmpCurrentAdvance(advanceEmp);
+      const newBal = Math.max(0, currentBal + diff);
+      await updateDoc(doc(db, 'employees', advanceEmp.id), {
+        advanceBalance: newBal,
+        updatedAt: Timestamp.now()
+      });
+
+      setEmployees(prev => prev.map(e => e.id === advanceEmp.id ? { ...e, advanceBalance: newBal } : e));
+      setAdvanceEmp({ ...advanceEmp, advanceBalance: newBal });
+      setAdvanceLedgerRecords(prev => prev.map(l => l.id === record.refId ? { ...l, amount: newAmt } : l));
+      setAdvanceHistory(prev => prev.map(h => h.id === record.id ? { ...h, amount: newAmt } : h));
+      alert(`Advance updated to Rs ${newAmt.toLocaleString()}!`);
+    } catch (err: any) {
+      alert("Error updating advance: " + err.message);
+    }
+  };
+
+  const handleDeleteHistoryAdvanceRecord = async (record: any) => {
+    if (!advanceEmp) return;
+    if (!confirm(`کیا آپ واقعی ${advanceEmp.name} کا یہ ایڈوانس (Rs ${Number(record.amount).toLocaleString()}) ختم کرنا چاہتے ہیں؟`)) return;
+
+    try {
+      await deleteDoc(doc(db, 'ledger', record.refId));
+      const currentBal = getEmpCurrentAdvance(advanceEmp);
+      const newBal = Math.max(0, currentBal - Number(record.amount));
+      await updateDoc(doc(db, 'employees', advanceEmp.id), {
+        advanceBalance: newBal,
+        updatedAt: Timestamp.now()
+      });
+
+      setEmployees(prev => prev.map(e => e.id === advanceEmp.id ? { ...e, advanceBalance: newBal } : e));
+      setAdvanceEmp({ ...advanceEmp, advanceBalance: newBal });
+      setAdvanceLedgerRecords(prev => prev.filter(l => l.id !== record.refId));
+      setAdvanceHistory(prev => prev.filter(h => h.id !== record.id));
+      alert("Advance record removed.");
+    } catch (err: any) {
+      alert("Error deleting advance: " + err.message);
+    }
+  };
+
   const handlePrintAdvanceReceipt = (record: any, empOverride?: Employee) => {
     const targetEmp = empOverride || advanceEmp;
     const pInfo = targetEmp ? getEmployeePayrollInfo(targetEmp) : null;
@@ -473,8 +739,8 @@ export function Employees() {
     const lastSlip = empSlips[0] || null;
 
     const targetMonth = lastSlip?.month || currentMonthStr;
-    const [yyyy, mm] = (targetMonth || currentMonthStr).split('-');
-    const daysInMonth = (yyyy && mm) ? (new Date(Number(yyyy), Number(mm), 0).getDate() || 30) : 30;
+    // Standard fixed 30-day formula for all months (salary always divided by 30)
+    const daysInMonth = 30;
 
     // Attendance records for current month (or target month)
     const currMonthAtt = attendanceRecords.filter(
@@ -490,16 +756,17 @@ export function Employees() {
     const chutiDays = absentCount + leaveCount + (halfDayCount * 0.5);
 
     const monthlyRate = Number(emp.monthlySalary) || 0;
-    const dailyRate = monthlyRate > 0 ? (monthlyRate / daysInMonth) : (Number(emp.dailyWage) || 0);
+    // Always calculate daily rate based on fixed 30 days
+    const dailyRate = monthlyRate > 0 ? (monthlyRate / 30) : (Number(emp.dailyWage) || 0);
 
-    // Chuti / absence deduction amount from current attendance
+    // Chuti / absence deduction amount from current attendance (based on 30-day daily rate)
     const chutiCutAmount = Math.round(chutiDays * dailyRate);
 
     // Base earned salary:
     // If a last payroll slip exists, use its generated salary (baseSalary, which already reflects working days of that payroll)
     // and if there are new current-month chutiyan not yet in that slip, deduct them if slip isn't for currentMonth
     let grossEarned = monthlyRate;
-    let workingDays = daysInMonth - chutiDays;
+    let workingDays = Math.max(0, 30 - chutiDays);
     let lastPayrollNet = lastSlip ? Number(lastSlip.netPayable || 0) : null;
     let lastPayrollBase = lastSlip ? Number(lastSlip.baseSalary || 0) : null;
     let lastPayrollMonth = lastSlip?.month || null;
@@ -507,12 +774,11 @@ export function Employees() {
 
     if (lastSlip) {
       // Start from the last generated payroll base salary (or netPayable before live advances)
-      // Wait: if lastSlip was generated with `days` working days, `lastSlip.baseSalary` already has that month's days cut!
-      // And if there are current month attendance chutiyan (when lastSlip is from a previous month or current month), we also account for chutiCutAmount if not already reflected in lastSlip.days.
+      // If lastSlip was generated with `days` working days, `lastSlip.baseSalary` already has that month's days cut!
       grossEarned = lastPayrollBase !== null ? lastPayrollBase : monthlyRate;
       if (lastPayrollMonth !== currentMonthStr && chutiCutAmount > 0) {
         grossEarned = Math.max(0, grossEarned - chutiCutAmount);
-      } else if (lastPayrollMonth === currentMonthStr && currMonthAtt.length > 0 && lastPayrollDays === daysInMonth && chutiCutAmount > 0) {
+      } else if (lastPayrollMonth === currentMonthStr && currMonthAtt.length > 0 && lastPayrollDays >= 30 && chutiCutAmount > 0) {
         grossEarned = Math.max(0, monthlyRate - chutiCutAmount);
       }
     } else {
@@ -611,9 +877,13 @@ export function Employees() {
         combinedAdv -= monthReturnsTotal;
       }
 
-      slipMonthAdvance = Math.max(0, combinedAdv);
+      slipMonthAdvance = (emp.advanceBalance !== undefined && emp.advanceBalance !== null)
+        ? Math.max(0, Number(emp.advanceBalance) || 0)
+        : Math.max(0, combinedAdv);
     } else {
-      if (monthGrossIssued > 0 && monthReturnsTotal > 0 && rawAdvBal === monthGrossIssued) {
+      if (emp.advanceBalance !== undefined && emp.advanceBalance !== null) {
+        slipMonthAdvance = Math.max(0, Number(emp.advanceBalance) || 0);
+      } else if (monthGrossIssued > 0 && monthReturnsTotal > 0 && rawAdvBal === monthGrossIssued) {
         slipMonthAdvance = Math.max(0, rawAdvBal - monthReturnsTotal);
       } else if (rawAdvBal > 0) {
         slipMonthAdvance = rawAdvBal;
@@ -929,9 +1199,19 @@ export function Employees() {
                     </td>
                     <td className="px-4 py-4 whitespace-nowrap text-right font-mono">
                       <div className="flex flex-col items-end">
-                        <span className={`text-sm font-bold ${advBal > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-500 dark:text-slate-400'}`}>
-                          {advBal > 0 ? `Rs ${advBal.toLocaleString()}` : 'Rs 0'}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span className={`text-sm font-bold ${advBal > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-500 dark:text-slate-400'}`}>
+                            {advBal > 0 ? `Rs ${advBal.toLocaleString()}` : 'Rs 0'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => openEditAdvanceModal(emp)}
+                            className="text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 p-0.5 rounded transition-colors"
+                            title="Edit advance manually / ایڈوانس درست کریں (کم یا زیادہ کریں)"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                         {pInfo.monthReturnsTotal > 0 && (
                           <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 mt-0.5">
                             Return Minus: -Rs {pInfo.monthReturnsTotal.toLocaleString()}
@@ -1015,6 +1295,14 @@ export function Employees() {
                         <button onClick={() => { setAdvanceEmp(emp); setShowAdvanceModal(true); }} className="text-emerald-700 bg-emerald-100 dark:bg-emerald-900/50 hover:bg-emerald-200 px-2 py-1 rounded text-xs font-semibold transition-colors">
                           Add Advance
                         </button>
+                        <button 
+                          onClick={() => openEditAdvanceModal(emp)} 
+                          className="text-amber-800 bg-amber-100 dark:bg-amber-900/50 hover:bg-amber-200 px-2 py-1 rounded text-xs font-semibold transition-colors flex items-center"
+                          title="Edit Advance Balance / ایڈوانس درست کریں (کم یا زیادہ کریں)"
+                        >
+                          <Sliders className="w-3 h-3 mr-1" />
+                          Edit Adv
+                        </button>
                         <button
                           onClick={() => handlePrintEmployeeThermalSlip(emp)}
                           className="text-amber-800 bg-amber-100 dark:bg-amber-900/50 hover:bg-amber-200 px-2 py-1 rounded text-xs font-semibold transition-colors flex items-center"
@@ -1085,7 +1373,29 @@ export function Employees() {
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm overflow-y-auto print:hidden">
           <div className="bg-white dark:bg-slate-900 rounded-lg shadow-xl w-full max-w-2xl overflow-hidden my-auto">
             <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800/50 flex justify-between items-center bg-slate-50 dark:bg-slate-800/50 sticky top-0 z-10">
-              <h3 className="font-semibold text-slate-800 dark:text-slate-100">Issue Advance to {advanceEmp.name}</h3>
+              <div className="flex items-center gap-2 sm:gap-3 flex-wrap">
+                <h3 className="font-semibold text-slate-800 dark:text-slate-100">Advance: {advanceEmp.name}</h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAdvanceModalTab(prev => prev === 'edit' ? 'issue' : 'edit');
+                    if (advanceModalTab !== 'edit') {
+                      const curAdv = getEmpCurrentAdvance(advanceEmp);
+                      setInlineEditAdvanceAmount(String(curAdv));
+                      setInlineEditAdvanceReason('');
+                    }
+                  }}
+                  className={`text-xs px-2.5 py-1 rounded-md font-semibold flex items-center transition-colors shadow-sm ${
+                    advanceModalTab === 'edit'
+                      ? 'bg-blue-100 text-blue-800 dark:bg-blue-900/60 dark:text-blue-200 hover:bg-blue-200'
+                      : 'bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-200 hover:bg-amber-200'
+                  }`}
+                  title="Manual advance edit / ایڈوانس بیلنس میں ترمیم کریں (کم یا زیادہ کریں)"
+                >
+                  <Sliders className="w-3.5 h-3.5 mr-1" />
+                  {advanceModalTab === 'edit' ? '+ نیا ایڈوانس دیں (Issue New)' : '✏️ Edit Existing Advance (ایڈوانس درست کریں)'}
+                </button>
+              </div>
               <button 
                 onClick={() => {
                   setShowAdvanceModal(false);
@@ -1099,124 +1409,304 @@ export function Employees() {
             </div>
             
             <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-slate-100">
-              <form onSubmit={handleAddAdvance} className="p-6">
-                {(() => {
-                  const modalPInfo = getEmployeePayrollInfo(advanceEmp);
-                  const prevAdv = modalPInfo.totalAdvanceTaken;
-                  const newAdvInput = Number(advanceAmount) || 0;
-                  const newTotalAdv = prevAdv + newAdvInput;
-                  const newRemPayroll = modalPInfo.grossEarned - newTotalAdv;
-                  return (
-                    <div className="space-y-2 mb-4 bg-slate-50 dark:bg-slate-800/60 p-3 rounded-lg border border-slate-200 dark:border-slate-700">
-                      <div className="grid grid-cols-3 gap-2 pb-2 border-b border-slate-200 dark:border-slate-700">
-                        <div>
-                          <label className="block text-[10px] uppercase tracking-wider font-bold text-slate-500">
-                            Previous Advance
-                          </label>
-                          <div className="text-sm font-mono font-bold text-slate-800 dark:text-slate-100">
-                            Rs {prevAdv.toLocaleString()}
-                          </div>
-                        </div>
-                        <div>
-                          <label className="block text-[10px] uppercase tracking-wider font-bold text-amber-600">
-                            + Current Advance
-                          </label>
-                          <div className="text-sm font-mono font-bold text-amber-600">
-                            Rs {newAdvInput.toLocaleString()}
-                          </div>
-                        </div>
-                        <div>
-                          <label className="block text-[10px] uppercase tracking-wider font-bold text-rose-600">
-                            = Total Advance
-                          </label>
-                          <div className="text-sm font-mono font-extrabold text-rose-600">
-                            Rs {newTotalAdv.toLocaleString()}
-                          </div>
-                        </div>
-                      </div>
-                      <div className="flex justify-between items-center pt-1 text-xs">
-                        <div>
-                          <span className="text-slate-500 font-semibold">
-                            {modalPInfo.lastSlip ? `Payroll (${modalPInfo.lastPayrollMonth}): ` : 'Payroll Salary: '}
-                          </span>
-                          <span className="font-mono font-bold text-slate-800 dark:text-slate-100">
-                            Rs {modalPInfo.grossEarned.toLocaleString()}
-                          </span>
-                        </div>
-                        <div>
-                          <span className="text-slate-500 font-semibold">Net Balance: </span>
-                          <span className={`font-mono font-extrabold ${newRemPayroll < 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
-                            Rs {newRemPayroll.toLocaleString()}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })()}
-
-                <div className="mb-4">
-                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1">
-                    Advance Date
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    value={advanceDate}
-                    onChange={(e) => setAdvanceDate(e.target.value)}
-                    className="w-full rounded-md border-slate-300 dark:border-slate-600 shadow-sm focus:border-blue-500 focus:ring-blue-500 sm:text-sm"
-                  />
-                </div>
-
-                <div className="mb-4">
-                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1">
-                    New Advance Amount (Rs)
-                  </label>
-                  <input
-                    type="number"
-                    required
-                    min="1"
-                    value={advanceAmount}
-                    onChange={(e) => setAdvanceAmount(e.target.value)}
-                    className="w-full rounded-md border-slate-300 dark:border-slate-600 shadow-sm focus:border-blue-500 focus:ring-blue-500 sm:text-sm"
-                    placeholder="e.g. 5000"
-                  />
-                </div>
-
-                <div className="mb-6">
-                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1">
-                    Description / Note
-                  </label>
-                  <input
-                    type="text"
-                    value={advanceDesc}
-                    onChange={(e) => setAdvanceDesc(e.target.value)}
-                    className="w-full rounded-md border-slate-300 dark:border-slate-600 shadow-sm focus:border-blue-500 focus:ring-blue-500 sm:text-sm"
-                    placeholder="Optional note"
-                  />
-                </div>
-
-                <div className="space-y-3">
-                  <button
-                    type="submit"
-                    disabled={isSubmitting}
-                    className="w-full px-4 py-3 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-all font-bold shadow-lg disabled:opacity-50 flex items-center justify-center"
-                  >
-                    <Receipt className="w-5 h-5 mr-2" />
-                    {isSubmitting ? 'Saving...' : 'ISSUE ADVANCE & PRINT THERMAL SLIP'}
-                  </button>
-                  
-                  {currentPrintRecord && (
+              {advanceModalTab === 'edit' ? (
+                <form onSubmit={handleSaveInlineEditAdvance} className="p-6">
+                  {/* Tab Selector */}
+                  <div className="flex bg-slate-100 dark:bg-slate-800 p-1 rounded-lg mb-4">
                     <button
                       type="button"
-                      onClick={() => handlePrintAdvanceReceipt(currentPrintRecord)}
-                      className="w-full px-4 py-3 bg-emerald-600 text-white rounded-lg hover:bg-emerald-700 transition-all font-bold shadow-lg flex items-center justify-center"
+                      onClick={() => setAdvanceModalTab('issue')}
+                      className="flex-1 py-1.5 text-xs font-bold rounded-md transition-all text-slate-600 dark:text-slate-400 hover:text-slate-900 flex items-center justify-center gap-1"
                     >
-                      <Printer className="w-5 h-5 mr-2" />
-                      RE-PRINT THERMAL ADVANCE SLIP
+                      <Plus className="w-3.5 h-3.5" />
+                      + نیا ایڈوانس (Issue New)
                     </button>
-                  )}
-                </div>
-              </form>
+                    <button
+                      type="button"
+                      onClick={() => setAdvanceModalTab('edit')}
+                      className="flex-1 py-1.5 text-xs font-bold rounded-md transition-all bg-amber-600 text-white shadow-sm flex items-center justify-center gap-1"
+                    >
+                      <Sliders className="w-3.5 h-3.5" />
+                      ✏️ موجودہ ایڈوانس درست کریں (Edit Existing)
+                    </button>
+                  </div>
+
+                  {(() => {
+                    const curAdv = getEmpCurrentAdvance(advanceEmp);
+                    const targetAdv = Number(inlineEditAdvanceAmount) || 0;
+                    const diff = targetAdv - curAdv;
+
+                    return (
+                      <div className="space-y-4">
+                        <div className="bg-amber-50/70 dark:bg-amber-950/40 p-3.5 rounded-xl border border-amber-200 dark:border-amber-800">
+                          <div className="flex justify-between items-center mb-1.5">
+                            <span className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                              موجودہ کل ایڈوانس (Current Advance):
+                            </span>
+                            <span className="text-base font-mono font-extrabold text-amber-900 dark:text-amber-200">
+                              Rs {curAdv.toLocaleString()}
+                            </span>
+                          </div>
+                          <div className="flex justify-between items-center text-xs mb-1.5">
+                            <span className="text-slate-600 dark:text-slate-400">نیا ایڈوانس بیلنس ہوگا:</span>
+                            <span className="font-mono font-bold text-slate-800 dark:text-slate-100">
+                              Rs {targetAdv.toLocaleString()}
+                            </span>
+                          </div>
+                          <div className="pt-2 border-t border-amber-200 dark:border-amber-800 flex justify-between items-center text-xs font-bold">
+                            <span className="text-slate-600 dark:text-slate-400">فرق (Difference):</span>
+                            {diff > 0 ? (
+                              <span className="text-rose-600 font-bold">+Rs {diff.toLocaleString()} (ایڈوانس بڑھے گا)</span>
+                            ) : diff < 0 ? (
+                              <span className="text-emerald-600 font-bold">-Rs {Math.abs(diff).toLocaleString()} (ایڈوانس کم ہوگا)</span>
+                            ) : (
+                              <span className="text-slate-500">کوئی تبدیلی نہیں (No Change)</span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                            تاریخ (Adjustment Date)
+                          </label>
+                          <input
+                            type="date"
+                            required
+                            value={advanceDate}
+                            onChange={(e) => setAdvanceDate(e.target.value)}
+                            className="w-full rounded-md border-slate-300 dark:border-slate-600 shadow-sm focus:border-amber-500 focus:ring-amber-500 sm:text-sm"
+                          />
+                        </div>
+
+                        <div>
+                          <div className="flex justify-between items-center mb-1">
+                            <label className="block text-xs font-bold text-slate-800 dark:text-slate-200">
+                              نیا کل ایڈوانس بیلنس (New Total Advance Amount)
+                            </label>
+                            <div className="flex gap-1">
+                              <button
+                                type="button"
+                                onClick={() => setInlineEditAdvanceAmount('0')}
+                                className="text-[10px] bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 px-2 py-0.5 rounded font-medium transition-colors"
+                              >
+                                Set 0 (ختم کریں)
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setInlineEditAdvanceAmount(String(curAdv))}
+                                className="text-[10px] bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 px-2 py-0.5 rounded font-medium transition-colors"
+                              >
+                                Reset ({curAdv})
+                              </button>
+                            </div>
+                          </div>
+                          <div className="relative">
+                            <span className="absolute inset-y-0 left-0 pl-3 flex items-center font-bold text-slate-500 sm:text-sm">Rs</span>
+                            <input
+                              type="number"
+                              required
+                              min="0"
+                              step="1"
+                              value={inlineEditAdvanceAmount}
+                              onChange={(e) => setInlineEditAdvanceAmount(e.target.value)}
+                              className="w-full pl-10 pr-3 py-2.5 rounded-lg border-slate-300 dark:border-slate-600 shadow-sm font-mono font-bold text-base focus:border-amber-500 focus:ring-amber-500 sm:text-sm"
+                              placeholder="مثلاً 8000 یا 10000"
+                              autoFocus
+                            />
+                          </div>
+                          <p className="text-[11px] text-slate-500 mt-1">
+                            مثال: اگر ورکر کا ایڈوانس 9,500 ہے تو اسے یہاں کم کر کے 8,000 یا بڑھا کر 10,000 درج کریں
+                          </p>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">
+                            وضاحت یا وجہ (Optional Reason / Note)
+                          </label>
+                          <input
+                            type="text"
+                            value={inlineEditAdvanceReason}
+                            onChange={(e) => setInlineEditAdvanceReason(e.target.value)}
+                            className="w-full rounded-md border-slate-300 dark:border-slate-600 shadow-sm focus:border-amber-500 focus:ring-amber-500 sm:text-sm"
+                            placeholder="مثلاً: ایڈوانس درستگی / غلط اندراج"
+                          />
+                        </div>
+
+                        <div className="pt-2">
+                          <button
+                            type="submit"
+                            disabled={isUpdatingAdvance}
+                            className="w-full py-3 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-bold shadow-lg transition-all flex items-center justify-center gap-2"
+                          >
+                            <Check className="w-5 h-5" />
+                            {isUpdatingAdvance ? 'Updating...' : 'UPDATE EXISTING ADVANCE (ایڈوانس درست کریں)'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </form>
+              ) : (
+                <form onSubmit={handleAddAdvance} className="p-6">
+                  {/* Tab Selector */}
+                  <div className="flex bg-slate-100 dark:bg-slate-800 p-1 rounded-lg mb-4">
+                    <button
+                      type="button"
+                      onClick={() => setAdvanceModalTab('issue')}
+                      className="flex-1 py-1.5 text-xs font-bold rounded-md transition-all bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm flex items-center justify-center gap-1"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      + نیا ایڈوانس (Issue New)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAdvanceModalTab('edit');
+                        const curAdv = getEmpCurrentAdvance(advanceEmp);
+                        setInlineEditAdvanceAmount(String(curAdv));
+                        setInlineEditAdvanceReason('');
+                      }}
+                      className="flex-1 py-1.5 text-xs font-bold rounded-md transition-all text-amber-700 dark:text-amber-400 hover:bg-amber-100/50 flex items-center justify-center gap-1"
+                    >
+                      <Sliders className="w-3.5 h-3.5" />
+                      ✏️ موجودہ ایڈوانس درست کریں (Edit Existing)
+                    </button>
+                  </div>
+
+                  {(() => {
+                    const modalPInfo = getEmployeePayrollInfo(advanceEmp);
+                    const prevAdv = getEmpCurrentAdvance(advanceEmp);
+                    const newAdvInput = Number(advanceAmount) || 0;
+                    const newTotalAdv = prevAdv + newAdvInput;
+                    const newRemPayroll = modalPInfo.grossEarned - newTotalAdv;
+                    return (
+                      <div className="space-y-2 mb-4 bg-slate-50 dark:bg-slate-800/60 p-3 rounded-lg border border-slate-200 dark:border-slate-700">
+                        <div className="grid grid-cols-3 gap-2 pb-2 border-b border-slate-200 dark:border-slate-700">
+                          <div>
+                            <div className="flex items-center justify-between">
+                              <label className="block text-[10px] uppercase tracking-wider font-bold text-slate-500">
+                                Previous Advance
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAdvanceModalTab('edit');
+                                  const curAdv = getEmpCurrentAdvance(advanceEmp);
+                                  setInlineEditAdvanceAmount(String(curAdv));
+                                  setInlineEditAdvanceReason('');
+                                }}
+                                className="text-[10px] font-bold text-amber-600 dark:text-amber-400 hover:underline flex items-center"
+                                title="Edit existing advance manually / موجودہ ایڈوانس درست کریں"
+                              >
+                                <Edit3 className="w-2.5 h-2.5 mr-0.5" />
+                                Edit
+                              </button>
+                            </div>
+                            <div className="text-sm font-mono font-bold text-slate-800 dark:text-slate-100">
+                              Rs {prevAdv.toLocaleString()}
+                            </div>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] uppercase tracking-wider font-bold text-amber-600">
+                              + Current Advance
+                            </label>
+                            <div className="text-sm font-mono font-bold text-amber-600">
+                              Rs {newAdvInput.toLocaleString()}
+                            </div>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] uppercase tracking-wider font-bold text-rose-600">
+                              = Total Advance
+                            </label>
+                            <div className="text-sm font-mono font-extrabold text-rose-600">
+                              Rs {newTotalAdv.toLocaleString()}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex justify-between items-center pt-1 text-xs">
+                          <div>
+                            <span className="text-slate-500 font-semibold">
+                              {modalPInfo.lastSlip ? `Payroll (${modalPInfo.lastPayrollMonth}): ` : 'Payroll Salary: '}
+                            </span>
+                            <span className="font-mono font-bold text-slate-800 dark:text-slate-100">
+                              Rs {modalPInfo.grossEarned.toLocaleString()}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-slate-500 font-semibold">Net Balance: </span>
+                            <span className={`font-mono font-extrabold ${newRemPayroll < 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
+                              Rs {newRemPayroll.toLocaleString()}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  <div className="mb-4">
+                    <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1">
+                      Advance Date
+                    </label>
+                    <input
+                      type="date"
+                      required
+                      value={advanceDate}
+                      onChange={(e) => setAdvanceDate(e.target.value)}
+                      className="w-full rounded-md border-slate-300 dark:border-slate-600 shadow-sm focus:border-blue-500 focus:ring-blue-500 sm:text-sm"
+                    />
+                  </div>
+
+                  <div className="mb-4">
+                    <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1">
+                      New Advance Amount (Rs)
+                    </label>
+                    <input
+                      type="number"
+                      required
+                      min="1"
+                      value={advanceAmount}
+                      onChange={(e) => setAdvanceAmount(e.target.value)}
+                      className="w-full rounded-md border-slate-300 dark:border-slate-600 shadow-sm focus:border-blue-500 focus:ring-blue-500 sm:text-sm"
+                      placeholder="e.g. 5000"
+                    />
+                  </div>
+
+                  <div className="mb-6">
+                    <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1">
+                      Description / Note
+                    </label>
+                    <input
+                      type="text"
+                      value={advanceDesc}
+                      onChange={(e) => setAdvanceDesc(e.target.value)}
+                      className="w-full rounded-md border-slate-300 dark:border-slate-600 shadow-sm focus:border-blue-500 focus:ring-blue-500 sm:text-sm"
+                      placeholder="Optional note"
+                    />
+                  </div>
+
+                  <div className="space-y-3">
+                    <button
+                      type="submit"
+                      disabled={isSubmitting}
+                      className="w-full px-4 py-3 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-all font-bold shadow-lg disabled:opacity-50 flex items-center justify-center"
+                    >
+                      <Receipt className="w-5 h-5 mr-2" />
+                      {isSubmitting ? 'Saving...' : 'ISSUE ADVANCE & PRINT THERMAL SLIP'}
+                    </button>
+                    
+                    {currentPrintRecord && (
+                      <button
+                        type="button"
+                        onClick={() => handlePrintAdvanceReceipt(currentPrintRecord)}
+                        className="w-full px-4 py-3 bg-emerald-600 text-white rounded-lg hover:bg-emerald-700 transition-all font-bold shadow-lg flex items-center justify-center"
+                      >
+                        <Printer className="w-5 h-5 mr-2" />
+                        RE-PRINT THERMAL ADVANCE SLIP
+                      </button>
+                    )}
+                  </div>
+                </form>
+              )}
 
               <div className="p-6 bg-slate-50 dark:bg-slate-800/50 flex flex-col h-[400px]">
                 <div className="flex justify-between items-center mb-4">
@@ -1251,7 +1741,7 @@ export function Employees() {
                             {new Date(record.date).toLocaleDateString()}
                           </span>
                         </div>
-                        <p className="text-xs text-slate-600 dark:text-slate-300 pr-20">
+                        <p className="text-xs text-slate-600 dark:text-slate-300 pr-24">
                           {record.desc}
                         </p>
                         {record.previousAdvance !== undefined && record.totalAdvance !== undefined && (
@@ -1259,16 +1749,39 @@ export function Employees() {
                             Prev: Rs {Number(record.previousAdvance).toLocaleString()} + Curr: Rs {Number(record.amount).toLocaleString()} = Total: Rs {Number(record.totalAdvance).toLocaleString()}
                           </div>
                         )}
-                        {record.type === 'issue' && (
-                          <button 
-                            onClick={() => handlePrintAdvanceReceipt(record)}
-                            className="absolute right-2 bottom-2 px-2 py-1 bg-amber-100 hover:bg-amber-200 text-amber-900 rounded text-[10px] font-bold flex items-center gap-1 transition-colors"
-                            title="Print Thermal Slip"
-                          >
-                            <Printer className="w-3 h-3" />
-                            Slip
-                          </button>
-                        )}
+                        <div className="absolute right-2 bottom-2 flex items-center space-x-1">
+                          {record.type === 'issue' && record.refId && !String(record.id).startsWith('payroll-') && !String(record.id).startsWith('ret-') && (
+                            <>
+                              <button 
+                                type="button"
+                                onClick={() => handleEditHistoryAdvanceRecord(record)}
+                                className="px-1.5 py-0.5 bg-sky-100 hover:bg-sky-200 text-sky-800 dark:bg-sky-950 dark:text-sky-300 rounded text-[10px] font-bold flex items-center gap-0.5 transition-colors"
+                                title="Edit this advance entry (اس ایڈوانس کی رقم درست کریں)"
+                              >
+                                <Edit2 className="w-2.5 h-2.5" />
+                                Edit
+                              </button>
+                              <button 
+                                type="button"
+                                onClick={() => handleDeleteHistoryAdvanceRecord(record)}
+                                className="px-1.5 py-0.5 bg-rose-100 hover:bg-rose-200 text-rose-800 dark:bg-rose-950 dark:text-rose-300 rounded text-[10px] font-bold flex items-center transition-colors"
+                                title="Delete this advance entry (ختم کریں)"
+                              >
+                                <Trash2 className="w-2.5 h-2.5" />
+                              </button>
+                            </>
+                          )}
+                          {record.type === 'issue' && (
+                            <button 
+                              onClick={() => handlePrintAdvanceReceipt(record)}
+                              className="px-2 py-0.5 bg-amber-100 hover:bg-amber-200 text-amber-900 rounded text-[10px] font-bold flex items-center gap-1 transition-colors"
+                              title="Print Thermal Slip"
+                            >
+                              <Printer className="w-3 h-3" />
+                              Slip
+                            </button>
+                          )}
+                        </div>
                       </div>
                     ))
                   )}
@@ -1278,6 +1791,187 @@ export function Employees() {
           </div>
         </div>
       )}
+
+      {/* Manual Edit Advance Modal (ایڈوانس بیلنس میں ترمیم / درستگی) */}
+      {showEditAdvanceModal && editAdvanceEmp && (() => {
+        const curAdv = getEmpCurrentAdvance(editAdvanceEmp);
+        const inputAdv = Number(manualAdvanceAmount) || 0;
+        const diff = inputAdv - curAdv;
+        const pInfo = getEmployeePayrollInfo(editAdvanceEmp);
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm overflow-y-auto print:hidden">
+            <div className="bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-lg overflow-hidden my-auto border border-slate-200 dark:border-slate-800">
+              <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex justify-between items-center bg-gradient-to-r from-amber-500/10 via-amber-500/5 to-transparent">
+                <div className="flex items-center space-x-2">
+                  <div className="p-2 bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300 rounded-lg">
+                    <Sliders className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-slate-900 dark:text-slate-100 text-base">
+                      Edit Advance Balance (ایڈوانس درست کریں)
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      {editAdvanceEmp.name} • {editAdvanceEmp.post || editAdvanceEmp.role} {editAdvanceEmp.phone ? `(${editAdvanceEmp.phone})` : ''}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowEditAdvanceModal(false);
+                    setEditAdvanceEmp(null);
+                  }}
+                  className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-full transition-colors"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <form onSubmit={handleSaveManualAdvance} className="p-6 space-y-4">
+                {/* Current vs Target Advance Card */}
+                <div className="bg-slate-50 dark:bg-slate-800/60 rounded-xl p-4 border border-slate-200 dark:border-slate-700 space-y-3">
+                  <div className="grid grid-cols-2 gap-3 text-center">
+                    <div className="p-2.5 bg-white dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-700">
+                      <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block">
+                        Existing Advance (موجودہ ایڈوانس)
+                      </span>
+                      <span className="text-lg font-mono font-extrabold text-slate-800 dark:text-slate-100">
+                        Rs {curAdv.toLocaleString()}
+                      </span>
+                    </div>
+
+                    <div className="p-2.5 bg-white dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-700">
+                      <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block">
+                        New Advance (نیا ایڈوانس)
+                      </span>
+                      <span className={`text-lg font-mono font-extrabold ${diff > 0 ? 'text-amber-600' : diff < 0 ? 'text-emerald-600' : 'text-slate-700 dark:text-slate-300'}`}>
+                        Rs {inputAdv.toLocaleString()}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Difference Badge */}
+                  <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-semibold">
+                    <span className="text-slate-500">Adjustment (فرق):</span>
+                    {diff > 0 ? (
+                      <span className="text-amber-600 dark:text-amber-400 font-bold flex items-center">
+                        +Rs {diff.toLocaleString()} (Advance اضافہ ہوگا)
+                      </span>
+                    ) : diff < 0 ? (
+                      <span className="text-emerald-600 dark:text-emerald-400 font-bold flex items-center">
+                        -Rs {Math.abs(diff).toLocaleString()} (Advance کم ہوگا)
+                      </span>
+                    ) : (
+                      <span className="text-slate-500 dark:text-slate-400 font-bold">
+                        کوئی تبدیلی نہیں (No Change)
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between pt-1">
+                    <span>Earned Salary: <strong className="text-slate-700 dark:text-slate-200">Rs {pInfo.grossEarned.toLocaleString()}</strong></span>
+                    <span>Remaining Pay: <strong className={pInfo.grossEarned - inputAdv < 0 ? 'text-rose-600' : 'text-emerald-600'}>Rs {(pInfo.grossEarned - inputAdv).toLocaleString()}</strong></span>
+                  </div>
+                </div>
+
+                {/* Date */}
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Adjustment Date (تاریخ)
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={manualAdvanceDate}
+                    onChange={(e) => setManualAdvanceDate(e.target.value)}
+                    className="w-full rounded-lg border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-sm focus:border-amber-500 focus:ring-amber-500 text-sm"
+                  />
+                </div>
+
+                {/* New Advance Input */}
+                <div>
+                  <div className="flex justify-between items-center mb-1">
+                    <label className="block text-xs font-bold text-slate-800 dark:text-slate-200">
+                      Manual Advance Amount / نیا کل ایڈوانس (Rs)
+                    </label>
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setManualAdvanceAmount('0')}
+                        className="text-[10px] bg-slate-100 hover:bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300 px-2 py-0.5 rounded font-medium transition-colors"
+                      >
+                        Set 0 (ختم کریں)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setManualAdvanceAmount(String(curAdv))}
+                        className="text-[10px] bg-slate-100 hover:bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300 px-2 py-0.5 rounded font-medium transition-colors"
+                      >
+                        Reset ({curAdv})
+                      </button>
+                    </div>
+                  </div>
+                  <div className="relative rounded-lg shadow-sm">
+                    <div className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3">
+                      <span className="text-slate-500 font-bold sm:text-sm">Rs</span>
+                    </div>
+                    <input
+                      type="number"
+                      required
+                      min="0"
+                      step="1"
+                      value={manualAdvanceAmount}
+                      onChange={(e) => setManualAdvanceAmount(e.target.value)}
+                      className="block w-full rounded-lg border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-10 pr-3 py-2.5 text-base font-mono font-bold text-slate-900 dark:text-slate-100 focus:border-amber-500 focus:ring-amber-500"
+                      placeholder="e.g. 8000"
+                      autoFocus
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    مثال: اگر ایڈوانس 9,500 ہے تو اسے یہاں 8,000 یا 10,000 یا جو بھی رقم کرنی ہو درج کریں
+                  </p>
+                </div>
+
+                {/* Reason / Note */}
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Adjustment Reason / نوٹ یا وجہ (اختیاری)
+                  </label>
+                  <input
+                    type="text"
+                    value={manualAdvanceReason}
+                    onChange={(e) => setManualAdvanceReason(e.target.value)}
+                    className="w-full rounded-lg border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-sm focus:border-amber-500 focus:ring-amber-500 text-sm"
+                    placeholder="مثلاً: غلطی کی درستی / Manual Correction / ایڈجسٹمنٹ"
+                  />
+                </div>
+
+                {/* Action Buttons */}
+                <div className="pt-2 flex items-center justify-end space-x-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowEditAdvanceModal(false);
+                      setEditAdvanceEmp(null);
+                    }}
+                    className="px-4 py-2 text-sm font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors"
+                  >
+                    Cancel (منسوخ)
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isUpdatingAdvance}
+                    className="px-5 py-2.5 bg-amber-600 hover:bg-amber-700 text-white text-sm font-bold rounded-lg shadow-md hover:shadow-lg disabled:opacity-50 transition-all flex items-center"
+                  >
+                    {isUpdatingAdvance ? 'Updating...' : 'Save Advance (ایڈوانس محفوظ کریں)'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Advance Receipt Thermal Print Preview Modal (80mm Thermal Slip) */}
       {showSlipPreviewModal && currentPrintRecord && (() => {

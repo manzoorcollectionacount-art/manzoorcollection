@@ -72,9 +72,9 @@ export async function recordActivityLog(params: {
     let activeUser = params.user;
     if (!activeUser) {
       try {
-        const demoUser = sessionStorage.getItem('demo_app_user');
-        if (demoUser) {
-          activeUser = JSON.parse(demoUser);
+        const offlineUser = sessionStorage.getItem('offline_app_user');
+        if (offlineUser) {
+          activeUser = JSON.parse(offlineUser);
         } else {
           // Check all local storage keys for appUser
           const keys = Object.keys(localStorage);

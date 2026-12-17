@@ -1,13 +1,15 @@
 
+import 'dotenv/config';
 import { app } from './src/backend/app.js';
+import { getActiveDbDialect } from './src/backend/dbAdapter.js';
 import path from 'path';
 import express from 'express';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 async function start() {
   app.get("/api/health", (req, res) => {
-    res.json({ status: "ok" });
+    res.json({ status: "ok", dialect: getActiveDbDialect() });
   });
 
   // Vite middleware for development

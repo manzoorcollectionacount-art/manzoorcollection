@@ -5,7 +5,8 @@ import { db, safeCollectionSnapshot } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { TrendingUp, Printer, Lock, Eye, EyeOff } from 'lucide-react';
 import { format, startOfDay, endOfDay, subDays, isValid } from 'date-fns';
-import { safeFormat } from '../lib/utils';
+import { safeFormat, subscribeMidnightOrResume } from '../lib/utils';
+import { verifyFeaturePin } from '../lib/verifyFeaturePin';
 
 export function ProfitLossReport() {
   const { activeBranchId, setActiveBranchId, branches } = useBranch();
@@ -18,21 +19,34 @@ export function ProfitLossReport() {
 
   const [startDate, setStartDate] = useState(format(subDays(new Date(), 30), 'yyyy-MM-dd'));
   const [endDate, setEndDate] = useState(format(new Date(), 'yyyy-MM-dd'));
+  const todayRef = React.useRef(format(new Date(), 'yyyy-MM-dd'));
+
+  useEffect(() => {
+    return subscribeMidnightOrResume(() => {
+      const curToday = format(new Date(), 'yyyy-MM-dd');
+      if (curToday !== todayRef.current) {
+        const prevToday = todayRef.current;
+        todayRef.current = curToday;
+        setEndDate((prev) => (prev === prevToday ? curToday : prev));
+      }
+    });
+  }, []);
   
   const [sales, setSales] = useState<any[]>([]);
   const [expenses, setExpenses] = useState<any[]>([]);
   const [inventory, setInventory] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(false);
 
-  const handleUnlock = (e: React.FormEvent) => {
+  const handleUnlock = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (passwordInput === 'superadmin@@') {
+    const result = await verifyFeaturePin('profit_loss', passwordInput);
+    if (result.verified) {
       sessionStorage.setItem('profit_loss_unlocked', 'true');
       setIsUnlocked(true);
       setPasswordError('');
       setPasswordInput('');
     } else {
-      setPasswordError('Incorrect password! Please try again.');
+      setPasswordError(result.error || 'Incorrect password! Please try again.');
     }
   };
 
@@ -75,10 +89,15 @@ export function ProfitLossReport() {
       const expData = allLedger.filter((e: any) => e.category === 'Expense' && e.type === 'OUT');
       setExpenses(expData);
     });
+
+    const unsubInv = safeCollectionSnapshot(qInv, (snap) => {
+      setInventory(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    });
     
     return () => {
       unsubSales();
       unsubLedger();
+      unsubInv();
     };
   }, [activeBranchId, startDate, endDate]);
 
@@ -117,18 +136,18 @@ export function ProfitLossReport() {
       const amount = isReturn ? -Math.abs(Number(sale.total) || 0) : (Number(sale.total) || 0);
       
       let profit = 0;
-      if (!isReturn) {
-        const saleSubtotal = (sale.items || []).reduce((acc: number, item: any) => acc + ((Number(item.price) || 0) * (Number(item.qty) || 0)), 0);
-        const cost = (sale.items || []).reduce((acc: number, item: any) => {
+      if (!isReturn && sale.items && sale.items.length > 0) {
+        const saleSubtotal = sale.items.reduce((acc: number, item: any) => acc + ((Number(item.price) || 0) * (Number(item.qty) || 0)), 0);
+        const cost = sale.items.reduce((acc: number, item: any) => {
           let unitCost = item.cost;
-          if (unitCost === undefined || unitCost === 0 || unitCost === null) {
+          if (unitCost === undefined || unitCost === 0 || unitCost === null || isNaN(Number(unitCost))) {
              const invItem = inventory.find(inv => inv.id === item.id);
              unitCost = Number(invItem?.cost || 0);
           }
-          return acc + (unitCost * (item.qty || 0));
+          return acc + (Number(unitCost) * (Number(item.qty) || 0));
         }, 0);
         const discount = Number(sale.discount) || 0;
-        profit = Math.max(0, saleSubtotal - cost - discount);
+        profit = saleSubtotal - cost - discount;
       }
       
       dayData.revenue += amount;

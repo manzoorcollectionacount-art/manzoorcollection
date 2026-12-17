@@ -1,8 +1,8 @@
 import { createContext, useContext, useState, ReactNode, useEffect } from 'react';
 import { useAuth } from './AuthContext';
-import { collection, onSnapshot, query, where, addDoc, setDoc, updateDoc, deleteDoc, getDocs, getDoc, runTransaction, writeBatch } from '../lib/customFirestore';
+import { collection, warmUpOfflineCache } from '../lib/customFirestore';
 import toast from 'react-hot-toast';
-import { db, mainDb, safeGetDocs, safeCollectionSnapshot } from '../lib/firebase';
+import { mainDb, safeCollectionSnapshot } from '../lib/firebase';
 
 export interface Branch {
   id: string;
@@ -32,17 +32,16 @@ const BranchContext = createContext<BranchContextType>({
 export const useBranch = () => useContext(BranchContext);
 
 export function BranchProvider({ children }: { children: ReactNode }) {
-  const { user, firebaseUser } = useAuth();
+  const { user } = useAuth();
   const [branches, setBranches] = useState<Branch[]>([]);
   const [activeBranchId, setActiveBranchId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
-  // Fetch branches as soon as we have a firebase user, in parallel with user profile fetch
   useEffect(() => {
     if (!user) {
-      // If auth resolves to null, stop loading
-      // (AuthContext has loading: true initially, but firebaseUser is only set to null when auth completes as signed-out)
-      // Actually we just wait for firebaseUser. If no user, AuthContext will handle redirect.
+      setBranches([]);
+      setActiveBranchId(null);
+      setLoading(false);
       return;
     }
 
@@ -62,12 +61,12 @@ export function BranchProvider({ children }: { children: ReactNode }) {
       }
     }, 4000);
 
-    const targetDb = mainDb; // Always fetch branches from main project
+    const targetDb = mainDb;
     const q = collection(targetDb, 'branches');
     const unsub = safeCollectionSnapshot(q, (snap) => {
       snapshotResolved = true;
       clearTimeout(safetyTimeout);
-      const bList = snap.docs.map(doc => ({ id: doc.id, ...(doc.data() || 0) } as Branch));
+      const bList = snap.docs.map(doc => ({ id: doc.id, ...(doc.data() || {}) } as Branch));
       setBranches(bList);
       try { localStorage.setItem('appBranches', JSON.stringify(bList)); } catch(e) { console.error('Failed to cache branches:', e); }
       setLoading(false);
@@ -80,7 +79,6 @@ export function BranchProvider({ children }: { children: ReactNode }) {
       } else {
          console.error("Error fetching branches:", error?.message || 0);
       }
-      
       setLoading(false);
     });
 
@@ -90,7 +88,6 @@ export function BranchProvider({ children }: { children: ReactNode }) {
     };
   }, [user]);
 
-  // Set active branch when user or branches ready
   useEffect(() => {
     if (user && branches.length > 0) {
       if (user.branchId && branches.some(b => b.id === user.branchId)) {
@@ -113,22 +110,23 @@ export function BranchProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  // Dynamically switch the Firebase project when active branch changes
   useEffect(() => {
     if (!user) return;
-    
-    // Switch Firebase project based on active branch for ANY user
+
+    if (activeBranchId) {
+      warmUpOfflineCache(activeBranchId, user.tenantId || user.uid, { role: user.role }).catch(() => {});
+    }
+
     if (activeBranchId && activeBranchId !== 'main') {
-        const branch = branches.find(b => b.id === activeBranchId);
-        const branchConfig = (branch as any)?.firebaseConfig;
-        if (branchConfig) {
-          import('../lib/firebase').then(({ switchFirebaseProject }) => {
-            switchFirebaseProject(branchConfig);
-          });
-          return;
-        }
+      const branch = branches.find(b => b.id === activeBranchId);
+      const branchConfig = (branch as any)?.firebaseConfig;
+      if (branchConfig) {
+        import('../lib/firebase').then(({ switchFirebaseProject }) => {
+          switchFirebaseProject(branchConfig);
+        });
+        return;
       }
-      // If no branch is active or it has no custom config, reset to Main project
+    }
     import('../lib/firebase').then(({ switchFirebaseProject }) => {
       switchFirebaseProject(null);
     });

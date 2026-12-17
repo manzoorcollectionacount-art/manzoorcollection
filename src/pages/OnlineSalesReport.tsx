@@ -1,12 +1,13 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { collection, query, where, getDocs, Timestamp } from '../lib/customFirestore';
-import { db } from '../lib/firebase';
+import { collection, query, where } from '../lib/customFirestore';
+import { db, safeCollectionSnapshot } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useBranch } from '../context/BranchContext';
 import { Search, Calendar, Filter, Users, Hash, FileSpreadsheet, Printer } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import clsx from 'clsx';
 import { format } from 'date-fns';
+import { subscribeMidnightOrResume } from '../lib/utils';
 
 export function OnlineSalesReport() {
   const { user } = useAuth();
@@ -24,63 +25,87 @@ export function OnlineSalesReport() {
     format(new Date(), 'yyyy-MM-dd')
   );
   const [selectedEmployee, setSelectedEmployee] = useState('');
+  const todayRef = React.useRef(format(new Date(), 'yyyy-MM-dd'));
+
+  useEffect(() => {
+    return subscribeMidnightOrResume(() => {
+      const curToday = format(new Date(), 'yyyy-MM-dd');
+      if (curToday !== todayRef.current) {
+        const prevToday = todayRef.current;
+        todayRef.current = curToday;
+        setStartDate((prev) => (prev === prevToday ? curToday : prev));
+        setEndDate((prev) => (prev === prevToday ? curToday : prev));
+      }
+    });
+  }, []);
   
   const [expandedEmployeeId, setExpandedEmployeeId] = useState<string | null>(null);
 
   useEffect(() => {
-    fetchData();
-  }, [startDate, endDate, user, activeBranchId]);
+    const tenantId = user?.tenantId || user?.uid;
+    if (!tenantId) return;
 
-  const fetchData = async () => {
     setIsLoading(true);
-    try {
-      const tenantId = user?.tenantId || user?.uid;
-      if (!tenantId) return;
+    const branchToQuery = activeBranchId || (branches.length > 0 ? branches[0].id : '');
 
-      const branchToQuery = activeBranchId || (branches.length > 0 ? branches[0].id : '');
+    let empQ: any = collection(db, 'onlineSalesEmployees');
+    empQ = query(empQ, where('tenantId', '==', tenantId));
 
-      // 1. Fetch Online Employees
-      let empQ: any = collection(db, 'onlineSalesEmployees');
-      empQ = query(empQ, where('tenantId', '==', tenantId));
-      
-      const empSnap = await getDocs(empQ);
-      let emps = empSnap.docs.map(d => ({ id: d.id, ...d.data() as any }));
+    const [sy, sm, sd] = startDate.split('-');
+    const start = new Date(Number(sy), Number(sm) - 1, Number(sd));
+    start.setHours(0, 0, 0, 0);
+    const [ey, em, ed] = endDate.split('-');
+    const end = new Date(Number(ey), Number(em) - 1, Number(ed));
+    end.setHours(23, 59, 59, 999);
+
+    let salesQ: any = query(
+      collection(db, 'sales'),
+      where('tenantId', '==', tenantId),
+      where('date', '>=', start.getTime()),
+      where('date', '<=', end.getTime())
+    );
+    if (branchToQuery && branchToQuery !== 'all' && branchToQuery !== 'main') {
+      salesQ = query(salesQ, where('branchId', '==', branchToQuery));
+    }
+
+    let empLoaded = false;
+    let salesLoaded = false;
+    const finishLoad = () => {
+      if (empLoaded && salesLoaded) setIsLoading(false);
+    };
+
+    const unsubEmp = safeCollectionSnapshot(empQ, (empSnap) => {
+      let emps = empSnap.docs.map((d: any) => ({ id: d.id, ...(d.data() as any) }));
       if (activeBranchId) {
-        emps = emps.filter(e => e.branchId === activeBranchId || (!e.branchId && activeBranchId === 'main'));
+        emps = emps.filter((e: any) => e.branchId === activeBranchId || (!e.branchId && activeBranchId === 'main'));
       }
       setEmployees(emps);
+      empLoaded = true;
+      finishLoad();
+    }, () => {
+      empLoaded = true;
+      finishLoad();
+    });
 
-      // 2. Fetch Sales within date range
-      const [sy, sm, sd] = startDate.split('-');
-      const start = new Date(Number(sy), Number(sm) - 1, Number(sd));
-      start.setHours(0, 0, 0, 0);
-      const [ey, em, ed] = endDate.split('-');
-      const end = new Date(Number(ey), Number(em) - 1, Number(ed));
-      end.setHours(23, 59, 59, 999);
-
-      let salesQ = query(
-        collection(db, 'sales'),
-        where('tenantId', '==', tenantId),
-        where('date', '>=', start.getTime()),
-        where('date', '<=', end.getTime())
-      );
-      
-      const salesSnap = await getDocs(salesQ);
-      let salesData = salesSnap.docs.map(d => ({ id: d.id, ...d.data() } as any));
-      
-      // Filter for online sales only, and apply branch filter
-      salesData = salesData.filter(s => 
-        s.saleType === 'Online' && 
+    const unsubSales = safeCollectionSnapshot(salesQ, (salesSnap) => {
+      let salesData = salesSnap.docs.map((d: any) => ({ id: d.id, ...(d.data() as any) }));
+      salesData = salesData.filter((s: any) =>
+        s.saleType === 'Online' &&
         (branchToQuery === 'all' || branchToQuery === 'main' || !branchToQuery ? true : s.branchId === branchToQuery)
       );
-      
       setSales(salesData);
-    } catch (error) {
-      console.error("Error fetching online sales report:", error);
-    } finally {
-      setIsLoading(false);
-    }
-  };
+      salesLoaded = true;
+      finishLoad();
+    }, () => {
+      salesLoaded = true;
+      finishLoad();
+    });
+
+    return () => {
+      unsubEmp();
+      unsubSales();
+    };
+  }, [startDate, endDate, user, activeBranchId, branches]);
 
   const reportData = useMemo(() => {
         const grouped = new Map<string, {

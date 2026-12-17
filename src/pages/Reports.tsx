@@ -1,12 +1,13 @@
 import React, { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router';
 import { useBranch } from '../context/BranchContext';
 import { useAuth } from '../context/AuthContext';
 import { collection, query, where, onSnapshot, addDoc, setDoc, updateDoc, deleteDoc, getDocs, getDoc, runTransaction, writeBatch } from '../lib/customFirestore';
 import { db, safeGetDocs, safeCollectionSnapshot } from '../lib/firebase';
-import { BarChart3, Printer, Boxes, Download, ArrowDownUp, Search, Filter, Layers } from 'lucide-react';
+import { BarChart3, Printer, Boxes, Download, ArrowDownUp, Search, Filter, Layers, Calendar, ChevronDown, ChevronUp, ExternalLink, CreditCard, X, Eye, Globe, Store } from 'lucide-react';
 import { BarChart, Bar, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts';
 import { format, startOfWeek, parseISO, isWithinInterval, startOfDay, endOfDay, subDays, isValid } from 'date-fns';
-import { safeFormat } from '../lib/utils';
+import { safeFormat, subscribeMidnightOrResume } from '../lib/utils';
 import { printInvoice } from '../lib/print';
 import clsx from 'clsx';
 
@@ -60,6 +61,7 @@ interface Payslip {
 }
 
 export function Reports() {
+  const navigate = useNavigate();
   const { user } = useAuth();
   const { activeBranchId, setActiveBranchId, branches } = useBranch();
   const [sales, setSales] = useState<Sale[]>([]);
@@ -71,59 +73,94 @@ export function Reports() {
   const [transfers, setTransfers] = useState<any[]>([]);
   const [empPurchases, setEmpPurchases] = useState<any[]>([]);
   const [empReturns, setEmpReturns] = useState<any[]>([]);
+  const [vendorsList, setVendorsList] = useState<any[]>([]);
+  const [customersList, setCustomersList] = useState<any[]>([]);
 
   const [startDate, setStartDate] = useState(() => {
     const now = new Date();
     return format(new Date(now.getFullYear(), now.getMonth(), 1), 'yyyy-MM-dd');
   });
   const [endDate, setEndDate] = useState(format(new Date(), 'yyyy-MM-dd'));
+  const reportsTodayRef = React.useRef(format(new Date(), 'yyyy-MM-dd'));
+
+  useEffect(() => {
+    return subscribeMidnightOrResume(() => {
+      const curToday = format(new Date(), 'yyyy-MM-dd');
+      if (curToday !== reportsTodayRef.current) {
+        const prevToday = reportsTodayRef.current;
+        reportsTodayRef.current = curToday;
+        setEndDate((prev) => (prev === prevToday ? curToday : prev));
+      }
+    });
+  }, []);
   const [aggregation, setAggregation] = useState<'daily' | 'weekly' | 'monthly' | 'yearly'>('daily');
   const [selectedReportVendorName, setSelectedReportVendorName] = useState<string>('ALL');
   const [expandedAdvanceId, setExpandedAdvanceId] = useState<string | null>(null);
   const [advanceSearchTerm, setAdvanceSearchTerm] = useState('');
   
+  // Vendor Payables & Customer Receivables filter states
+  const [vendorPayableFilter, setVendorPayableFilter] = useState<'all' | 'payable' | 'advance'>('all');
+  const [vendorPayableSearch, setVendorPayableSearch] = useState('');
+  const [customerReceivableFilter, setCustomerReceivableFilter] = useState<'all' | 'receivable' | 'advance'>('all');
+  const [customerReceivableSearch, setCustomerReceivableSearch] = useState('');
+
+  // Monthly Vendor Payments Report state
+  const [vendorPaymentFilterVendor, setVendorPaymentFilterVendor] = useState<string>('ALL');
+  const [vendorPaymentSearch, setVendorPaymentSearch] = useState('');
+  const [vendorPaymentViewMode, setVendorPaymentViewMode] = useState<'summary' | 'detailed'>('summary');
+  const [expandedVendorPaymentId, setExpandedVendorPaymentId] = useState<string | null>(null);
+  const [selectedPaymentMonth, setSelectedPaymentMonth] = useState<string>(() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  });
+
   // Stock Movement Report state
   const [stockMovementTypeFilter, setStockMovementTypeFilter] = useState<'all' | 'purchase' | 'sale' | 'transfer_in' | 'transfer_out' | 'return'>('all');
   const [stockSearchTerm, setStockSearchTerm] = useState('');
   const [stockCategoryFilter, setStockCategoryFilter] = useState('ALL');
   const [stockViewMode, setStockViewMode] = useState<'summary' | 'ledger'>('summary');
 
-  const [reportType, setReportType] = useState<'stock_movement' | 'sales' | 'daily_sales' | 'detailed_sales' | 'detailed_purchases' | 'items' | 'categories' | 'payments' | 'customers' | 'vendors' | 'vendor_items' | 'profitability' | 'advances'>('stock_movement');
+  const [reportType, setReportType] = useState<'stock_movement' | 'sales' | 'daily_sales' | 'detailed_sales' | 'detailed_purchases' | 'items' | 'categories' | 'payments' | 'customers' | 'vendors' | 'vendor_payables' | 'customer_receivables' | 'vendor_payments' | 'vendor_items' | 'profitability' | 'advances'>('stock_movement');
+  const [selectedPaymentMethodModal, setSelectedPaymentMethodModal] = useState<string | null>(null);
+  const [paymentDetailSearch, setPaymentDetailSearch] = useState('');
 
   const getDocTimestamp = (doc: any): number => {
     if (!doc) return 0;
-    if (typeof doc.date === 'number' && doc.date > 0) return doc.date;
+    if (typeof doc.date === 'number' && !isNaN(doc.date) && doc.date > 0) return doc.date;
     if (typeof doc.date === 'string') {
+      const num = Number(doc.date);
+      if (!isNaN(num) && num > 1000000000) return num;
       const p = new Date(doc.date).getTime();
       if (!isNaN(p) && p > 0) return p;
     }
-    if (doc.date && typeof doc.date === 'object') {
-      if (typeof doc.date.toMillis === 'function') return doc.date.toMillis();
-      if (typeof doc.date.seconds === 'number') return doc.date.seconds * 1000;
-      if (typeof doc.date._seconds === 'number') return doc.date._seconds * 1000;
+    if (doc.date?.toDate && typeof doc.date.toDate === 'function') return doc.date.toDate().getTime();
+    if (doc.date?.toMillis && typeof doc.date.toMillis === 'function') return doc.date.toMillis();
+    if (typeof doc.date?.seconds === 'number') return doc.date.seconds * 1000;
+    if (typeof doc.date?._seconds === 'number') return doc.date._seconds * 1000;
+
+    if (doc.createdAt?.toDate && typeof doc.createdAt.toDate === 'function') return doc.createdAt.toDate().getTime();
+    if (doc.createdAt?.toMillis && typeof doc.createdAt.toMillis === 'function') return doc.createdAt.toMillis();
+    if (typeof doc.createdAt?.seconds === 'number') return doc.createdAt.seconds * 1000;
+    if (typeof doc.createdAt?._seconds === 'number') return doc.createdAt._seconds * 1000;
+    if (typeof doc.createdAt === 'string') {
+      const num = Number(doc.createdAt);
+      if (!isNaN(num) && num > 1000000000) return num;
+      const p = new Date(doc.createdAt).getTime();
+      if (!isNaN(p) && p > 0) return p;
     }
-    if (doc.createdAt) {
-      if (typeof doc.createdAt.toMillis === 'function') return doc.createdAt.toMillis();
-      if (typeof doc.createdAt.seconds === 'number') return doc.createdAt.seconds * 1000;
-      if (typeof doc.createdAt._seconds === 'number') return doc.createdAt._seconds * 1000;
-      if (typeof doc.createdAt === 'number') return doc.createdAt;
-      if (typeof doc.createdAt === 'string') {
-        const p = new Date(doc.createdAt).getTime();
-        if (!isNaN(p) && p > 0) return p;
-      }
-    }
-    if (doc.updatedAt) {
-      if (typeof doc.updatedAt.toMillis === 'function') return doc.updatedAt.toMillis();
-      if (typeof doc.updatedAt.seconds === 'number') return doc.updatedAt.seconds * 1000;
-      if (typeof doc.updatedAt === 'number') return doc.updatedAt;
-    }
+    if (typeof doc.createdAt === 'number' && !isNaN(doc.createdAt) && doc.createdAt > 0) return doc.createdAt;
+
+    if (doc.updatedAt?.toDate && typeof doc.updatedAt.toDate === 'function') return doc.updatedAt.toDate().getTime();
+    if (doc.updatedAt?.toMillis && typeof doc.updatedAt.toMillis === 'function') return doc.updatedAt.toMillis();
+    if (typeof doc.updatedAt?.seconds === 'number') return doc.updatedAt.seconds * 1000;
+    if (typeof doc.updatedAt === 'number') return doc.updatedAt;
     return 0;
   };
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const tab = params.get('tab') as any;
-    if (tab && ['stock_movement', 'sales', 'daily_sales', 'detailed_sales', 'detailed_purchases', 'items', 'categories', 'payments', 'customers', 'vendors', 'vendor_items', 'profitability', 'advances'].includes(tab)) {
+    if (tab && ['stock_movement', 'sales', 'daily_sales', 'detailed_sales', 'detailed_purchases', 'items', 'categories', 'payments', 'customers', 'vendors', 'vendor_payables', 'customer_receivables', 'vendor_payments', 'vendor_items', 'profitability', 'advances'].includes(tab)) {
       setReportType(tab);
     }
   }, []);
@@ -141,6 +178,8 @@ export function Reports() {
     let qTransfers = collection(db, 'stock_transfers');
     let qEmpPurchases = query(collection(db, 'employeePurchases'), where('branchId', '==', branchToUse));
     let qEmpReturns = query(collection(db, 'employeeReturns'), where('branchId', '==', branchToUse));
+    let qVendors = collection(db, 'vendors');
+    let qCustomers = collection(db, 'customers');
 
     const unsubSales = safeCollectionSnapshot(qSales, (snap) => setSales(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) } as Sale))));
     const unsubPurchases = safeCollectionSnapshot(qPurchases, (snap) => setPurchases(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) } as Purchase))));
@@ -151,6 +190,8 @@ export function Reports() {
     const unsubTransfers = safeCollectionSnapshot(qTransfers, (snap) => setTransfers(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }))));
     const unsubEmpPurchases = safeCollectionSnapshot(qEmpPurchases, (snap) => setEmpPurchases(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }))));
     const unsubEmpReturns = safeCollectionSnapshot(qEmpReturns, (snap) => setEmpReturns(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }))));
+    const unsubVendors = safeCollectionSnapshot(qVendors, (snap) => setVendorsList(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }))));
+    const unsubCustomers = safeCollectionSnapshot(qCustomers, (snap) => setCustomersList(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) }))));
     
     return () => {
       unsubSales();
@@ -162,6 +203,8 @@ export function Reports() {
       unsubTransfers();
       unsubEmpPurchases();
       unsubEmpReturns();
+      unsubVendors();
+      unsubCustomers();
     };
   }, [user, activeBranchId, branches]);
 
@@ -256,50 +299,36 @@ export function Reports() {
       const pm = paymentMap.get(paymentMethod) || { revenue: 0, count: 0 };
       paymentMap.set(paymentMethod, { revenue: pm.revenue + revenueOfThisSale, count: pm.count + 1 });
 
-      const isReturn = sale.transactionType === 'Return';
+      const isPureReturn = sale.transactionType === 'Return' || (Number(sale.total) < 0 && (sale.items || []).length === 0);
+      const saleNet = revenueOfThisSale;
       const items = sale.items || [];
       const returnItems = sale.returnItems || [];
-      
-      // Exact integer allocation for revenues to ensure tallying matches sale.total perfectly
-      const itemsSubtotal = items.reduce((acc: number, i: any) => acc + (Number(i.qty || 0) * Number(i.price || 0)), 0);
-      const returnsSubtotal = returnItems.reduce((acc: number, i: any) => acc + (Number(i.qty || 0) * Number(i.price || 0)), 0);
-      const netSubtotal = itemsSubtotal - returnsSubtotal;
-      
-      let remainingTotal = Math.abs(sale.total || 0);
-      let remainingNet = Math.abs(netSubtotal);
 
-      const processItem = (item: any, isReturnItem: boolean) => {
-        let qty = Number(item.qty || 0);
-        let itemBaseValue = Math.abs(qty * Number(item.price || 0));
-        let revenue = 0;
-        
-        if (remainingNet > 0) {
-           revenue = Math.round((itemBaseValue / remainingNet) * remainingTotal);
-           remainingTotal -= revenue;
-           remainingNet -= itemBaseValue;
-        } else if (netSubtotal === 0) {
-           // Fallback if net subtotal is 0 but there's a total (edge case)
-           revenue = Math.round(itemBaseValue);
-        }
+      const recordItem = (item: any, isReturnItem: boolean, allocatedRevenue: number) => {
+        const rawQty = Math.abs(Number(item.qty || 0));
+        const price = Math.abs(Number(item.price || 0));
+        let qty = rawQty;
+        let revenue = allocatedRevenue;
         
         let unitCost = item.cost;
-        if (unitCost === undefined || 0) {
-          const invItem = inventory.find(inv => inv.id === item.id || 0);
+        if (unitCost === undefined || unitCost === 0 || unitCost === null) {
+          const invItem = inventory.find(inv => inv.id === item.id);
           unitCost = Number(invItem?.cost || 0);
         }
-        let cost = Math.round(qty * unitCost);
+        let cost = Math.round(qty * (unitCost || 0));
 
-        const i = itemsMap.get(item.name) || { 
+        const key = item.name || 'Unknown Item';
+        const i = itemsMap.get(key) || { 
           grossRevenue: 0, 
           returnRevenue: 0, 
           netRevenue: 0, 
           grossQty: 0, 
           returnQty: 0, 
           netQty: 0, 
-          price: item.price || 0 
+          price: price || 0 
         };
 
-        if (isReturn || isReturnItem) {
+        if (isReturnItem) {
           i.returnRevenue += Math.abs(revenue);
           i.returnQty += Math.abs(qty);
           i.netRevenue -= Math.abs(revenue);
@@ -314,31 +343,87 @@ export function Reports() {
           i.netRevenue += revenue;
           i.netQty += qty;
         }
-        i.price = item.price || i.price;
-        itemsMap.set(item.name, i);
+        i.price = price || i.price;
+        itemsMap.set(key, i);
 
         let category = 'Uncategorized';
-        const invItem = inventory.find(inv => inv.id === item.id || 0);
+        const invItem = inventory.find(inv => inv.id === item.id);
         if (item.category) {
-             category = item.category;
+          category = item.category;
         } else if (invItem?.category) {
-             category = invItem.category;
+          category = invItem.category;
         }
         
         const cat = categoryMap.get(category) || { revenue: 0, qty: 0 };
         categoryMap.set(category, { revenue: cat.revenue + revenue, qty: cat.qty + qty });
 
-        const p = profitMap.get(item.name) || { revenue: 0, cost: 0, profit: 0, qty: 0 };
-        profitMap.set(item.name, {
+        const p = profitMap.get(key) || { revenue: 0, cost: 0, profit: 0, qty: 0 };
+        profitMap.set(key, {
           revenue: p.revenue + revenue,
-          cost: p.cost + cost,
+          cost: p.cost + (isReturnItem ? -Math.abs(cost) : cost),
           profit: p.profit + (revenue - cost),
           qty: p.qty + qty
         });
       };
 
-      items.forEach(item => processItem(item, false));
-      returnItems.forEach(item => processItem(item, true));
+      if (isPureReturn) {
+        const allRetItems = [...items, ...returnItems];
+        const retSub = allRetItems.reduce((acc: number, i: any) => acc + (Math.abs(Number(i.qty || 0)) * Math.abs(Number(i.price || 0))), 0);
+        const targetRet = Math.abs(saleNet);
+
+        let allocated = 0;
+        allRetItems.forEach((item: any, idx: number) => {
+          const base = Math.abs(Number(item.qty || 0)) * Math.abs(Number(item.price || 0));
+          let rev = 0;
+          if (idx === allRetItems.length - 1) {
+            rev = targetRet - allocated;
+          } else if (retSub > 0) {
+            rev = Math.round((base / retSub) * targetRet);
+            allocated += rev;
+          } else {
+            rev = base;
+            allocated += rev;
+          }
+          recordItem(item, true, rev);
+        });
+
+        if (allRetItems.length === 0) {
+          const dummyItem = { name: sale.description || 'Lump Sum Return', qty: 1, price: targetRet };
+          recordItem(dummyItem, true, targetRet);
+        }
+      } else {
+        const grossSub = items.reduce((acc: number, i: any) => acc + (Math.abs(Number(i.qty || 0)) * Math.abs(Number(i.price || 0))), 0);
+
+        let allocatedReturnSum = 0;
+        returnItems.forEach((item: any) => {
+          const base = Math.abs(Number(item.qty || 0)) * Math.abs(Number(item.price || 0));
+          allocatedReturnSum += base;
+          recordItem(item, true, base);
+        });
+
+        const grossTargetTotal = saleNet + allocatedReturnSum;
+        let allocatedGrossSum = 0;
+
+        items.forEach((item: any, idx: number) => {
+          const base = Math.abs(Number(item.qty || 0)) * Math.abs(Number(item.price || 0));
+          let rev = 0;
+          if (idx === items.length - 1) {
+            rev = grossTargetTotal - allocatedGrossSum;
+          } else if (grossSub > 0) {
+            rev = Math.round((base / grossSub) * grossTargetTotal);
+            allocatedGrossSum += rev;
+          } else {
+            rev = base;
+            allocatedGrossSum += rev;
+          }
+          recordItem(item, false, rev);
+        });
+
+        if (items.length === 0 && returnItems.length === 0) {
+          const dummyItem = { name: sale.description || 'Lump Sum Sale', qty: 1, price: Math.abs(saleNet) };
+          recordItem(dummyItem, false, saleNet);
+        }
+      }
 
       if (!activeBranchId) {
         const bName = branches.find(b => b.id === sale.branchId)?.name || 'Unknown';
@@ -865,6 +950,166 @@ export function Reports() {
 
     const stockCategories = Array.from(new Set(itemSummaryList.map(i => i.category || 'General'))).sort();
 
+    // Vendor Payables Calculation (Matches Dashboard and Vendors directory)
+    const vendorPayablesList = vendorsList
+      .filter(v => !activeBranchId || !v.branchId || v.branchId === activeBranchId || (activeBranchId === 'main' && !v.branchId) || v.isCourier || v.isGlobal)
+      .map(v => {
+        const vEntries = ledger.filter(e => e.vendorId === v.id);
+        const totalIn = vEntries.filter(e => e.type === 'IN').reduce((acc, curr) => acc + (Number(curr.amount) || 0), 0);
+        const totalOut = vEntries.filter(e => e.type === 'OUT').reduce((acc, curr) => acc + (Number(curr.amount) || 0), 0);
+        const balance = totalIn - totalOut;
+        return {
+          id: v.id,
+          name: v.name,
+          phone: v.phone || '',
+          balance,
+          dueAmount: Math.abs(balance),
+          isPayable: balance < 0
+        };
+      })
+      .sort((a, b) => b.dueAmount - a.dueAmount);
+
+    const totalVendorPayablesOnly = vendorPayablesList
+      .filter(v => v.balance < 0)
+      .reduce((sum, v) => sum + Math.abs(v.balance), 0);
+
+    const totalVendorAdvanceOnly = vendorPayablesList
+      .filter(v => v.balance > 0)
+      .reduce((sum, v) => sum + v.balance, 0);
+
+    // Customer Receivables Calculation (Matches Dashboard and Customers directory)
+    const customerReceivablesList = customersList
+      .filter(c => !activeBranchId || !c.branchId || c.branchId === activeBranchId || (activeBranchId === 'main' && !c.branchId))
+      .map(c => {
+        const cEntries = ledger.filter(e => e.customerId === c.id);
+        let balance = 0;
+        if (cEntries.length > 0) {
+          const totalIn = cEntries.filter(e => e.type === 'IN').reduce((acc, curr) => acc + (Number(curr.amount) || 0), 0);
+          const totalOut = cEntries.filter(e => e.type === 'OUT').reduce((acc, curr) => acc + (Number(curr.amount) || 0), 0);
+          balance = totalIn - totalOut;
+        } else {
+          const cSales = sales.filter(s => s.customerId === c.id);
+          cSales.forEach(s => {
+            const tot = Number(s.total) || 0;
+            const rec = Number(s.received !== undefined ? s.received : tot) || 0;
+            balance += (rec - tot);
+          });
+        }
+        return {
+          id: c.id,
+          name: c.name,
+          phone: c.phone || '',
+          city: c.city || '',
+          balance,
+          dueAmount: Math.abs(balance),
+          isReceivable: balance < 0
+        };
+      })
+      .sort((a, b) => b.dueAmount - a.dueAmount);
+
+    const totalCustomerReceivablesOnly = customerReceivablesList
+      .filter(c => c.balance < 0)
+      .reduce((sum, c) => sum + Math.abs(c.balance), 0);
+
+    const totalCustomerAdvanceOnly = customerReceivablesList
+      .filter(c => c.balance > 0)
+      .reduce((sum, c) => sum + c.balance, 0);
+
+    // Monthly Vendor Payments Report Calculation
+    const periodVendorPaymentEntries = filteredLedger
+      .filter(e => {
+        // User requested: pick Cash IN (type === 'IN') for vendor payment calculation
+        if (e.type !== 'IN') return false;
+
+        // Exclude customer transactions, owner capital, stock transfers, sale invoices
+        if (e.customerId || e.category === 'Customer Payment' || e.category === 'Sale Payment' || e.category === 'Sale Invoice' || e.category === 'Owner Capital' || e.category === 'Owner Withdrawal' || e.category === 'Stock Transfer') {
+          return false;
+        }
+
+        // Must be associated with a vendor
+        const isVendorAssociated = !!e.vendorId || (e.category && e.category.toLowerCase().includes('vendor')) || (e.description && e.description.toLowerCase().includes('vendor'));
+        if (!isVendorAssociated) return false;
+
+        // Exclude purchase credit bills if any
+        if (e.category === 'Vendor Bill' || e.category === 'Purchase Invoice') {
+          return false;
+        }
+
+        return true;
+      })
+      .map(e => {
+        const matchedVendor = vendorsList.find(v => v.id === e.vendorId);
+        let vName = matchedVendor?.name;
+        if (!vName) {
+          if (e.reference && e.reference.startsWith('Bill #')) {
+            const billId = e.reference.split(' ')[0].replace('Bill #', '');
+            const pur = purchases.find(p => p.id && p.id.toUpperCase().startsWith(billId));
+            if (pur?.vendorName) vName = pur.vendorName;
+          }
+        }
+        if (!vName) {
+          vName = e.vendorName || (e.description?.includes(':') ? e.description.split(':')[1]?.trim() : '') || e.reference || 'Unknown Vendor';
+        }
+
+        const amt = Number(e.amount) || 0;
+        const entryDate = getDocTimestamp(e);
+        return {
+          id: e.id,
+          vendorId: e.vendorId || matchedVendor?.id || 'unknown',
+          vendorName: vName,
+          vendorPhone: matchedVendor?.phone || '',
+          amount: amt,
+          date: entryDate,
+          displayDate: safeFormat(new Date(entryDate), 'dd MMM yyyy, hh:mm a'),
+          shortDate: safeFormat(new Date(entryDate), 'dd MMM yyyy'),
+          category: e.category || 'Cash IN (Payment)',
+          description: e.description || '',
+          reference: e.reference || '',
+          branchId: e.branchId
+        };
+      })
+      .sort((a, b) => b.date - a.date);
+
+    // Group by vendor
+    const vendorPaymentSummaryMap = new Map<string, {
+      vendorId: string;
+      vendorName: string;
+      vendorPhone: string;
+      totalPaid: number;
+      paymentsCount: number;
+      transactions: typeof periodVendorPaymentEntries;
+      currentBalance: number;
+    }>();
+
+    periodVendorPaymentEntries.forEach(entry => {
+      const vKey = entry.vendorId !== 'unknown' ? entry.vendorId : entry.vendorName.trim().toLowerCase();
+      const existing = vendorPaymentSummaryMap.get(vKey);
+      
+      if (existing) {
+        existing.totalPaid += entry.amount;
+        existing.paymentsCount += 1;
+        existing.transactions.push(entry);
+      } else {
+        const vPayable = vendorPayablesList.find(vp => vp.id === entry.vendorId || vp.name.trim().toLowerCase() === entry.vendorName.trim().toLowerCase());
+        vendorPaymentSummaryMap.set(vKey, {
+          vendorId: entry.vendorId,
+          vendorName: entry.vendorName,
+          vendorPhone: entry.vendorPhone || vPayable?.phone || '',
+          totalPaid: entry.amount,
+          paymentsCount: 1,
+          transactions: [entry],
+          currentBalance: vPayable ? vPayable.balance : 0
+        });
+      }
+    });
+
+    const vendorPaymentSummaryList = Array.from(vendorPaymentSummaryMap.values())
+      .sort((a, b) => b.totalPaid - a.totalPaid);
+
+    const totalVendorPaidInPeriod = vendorPaymentSummaryList.reduce((acc, v) => acc + v.totalPaid, 0);
+    const totalVendorPaymentTransactions = periodVendorPaymentEntries.length;
+    const topPaidVendor = vendorPaymentSummaryList.length > 0 ? vendorPaymentSummaryList[0] : null;
+
     return { 
       detailedSales,
       detailedPurchases,
@@ -879,10 +1124,23 @@ export function Reports() {
       customerReport,
       vendorReport,
       vendorDetailedReport,
+      vendorPayablesList,
+      totalVendorPayablesOnly,
+      totalVendorAdvanceOnly,
+      customerReceivablesList,
+      totalCustomerReceivablesOnly,
+      totalCustomerAdvanceOnly,
+      // Monthly Vendor Payments Report
+      vendorPaymentSummaryList,
+      periodVendorPaymentEntries,
+      totalVendorPaidInPeriod,
+      totalVendorPaymentTransactions,
+      topPaidVendor,
       allPurchasesVendors,
       profitabilityReport,
       categoriesReport,
       paymentsReport,
+      filteredSales,
       // Stock Movement Unified Report data
       stockMovement: {
         allMovements,
@@ -907,6 +1165,78 @@ export function Reports() {
   };
 
   const reports = reportData();
+
+  // Helper list of recent months for fast monthly selection
+  const generateMonthsList = () => {
+    const list = [];
+    const currDate = new Date();
+    for (let i = 0; i < 18; i++) {
+      const d = new Date(currDate.getFullYear(), currDate.getMonth() - i, 1);
+      const label = d.toLocaleString('en-US', { month: 'long', year: 'numeric' });
+      const value = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      list.push({ label, value, year: d.getFullYear(), month: d.getMonth() });
+    }
+    return list;
+  };
+  const monthsList = generateMonthsList();
+
+  const handlePaymentMonthChange = (monthVal: string) => {
+    setSelectedPaymentMonth(monthVal);
+    if (monthVal === 'custom') return;
+    const [yStr, mStr] = monthVal.split('-');
+    const y = Number(yStr);
+    const m = Number(mStr) - 1;
+    const firstDay = new Date(y, m, 1);
+    const lastDay = new Date(y, m + 1, 0);
+    setStartDate(format(firstDay, 'yyyy-MM-dd'));
+    setEndDate(format(lastDay, 'yyyy-MM-dd'));
+  };
+
+  const setQuickPeriod = (preset: 'this_month' | 'last_month' | 'last_30') => {
+    const now = new Date();
+    if (preset === 'this_month') {
+      const firstDay = new Date(now.getFullYear(), now.getMonth(), 1);
+      const lastDay = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+      const mVal = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+      setSelectedPaymentMonth(mVal);
+      setStartDate(format(firstDay, 'yyyy-MM-dd'));
+      setEndDate(format(lastDay, 'yyyy-MM-dd'));
+    } else if (preset === 'last_month') {
+      const firstDay = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+      const lastDay = new Date(now.getFullYear(), now.getMonth(), 0);
+      const mVal = `${firstDay.getFullYear()}-${String(firstDay.getMonth() + 1).padStart(2, '0')}`;
+      setSelectedPaymentMonth(mVal);
+      setStartDate(format(firstDay, 'yyyy-MM-dd'));
+      setEndDate(format(lastDay, 'yyyy-MM-dd'));
+    } else if (preset === 'last_30') {
+      setSelectedPaymentMonth('custom');
+      setStartDate(format(subDays(now, 30), 'yyyy-MM-dd'));
+      setEndDate(format(now, 'yyyy-MM-dd'));
+    }
+  };
+
+  const exportVendorPaymentsCSV = () => {
+    const bName = (branches.find(b => b.id === activeBranchId)?.name || 'branch').replace(/[^a-zA-Z0-9]/g, '_');
+    const headers = ['Date', 'Vendor Name', 'Phone', 'Reference / Voucher', 'Category', 'Description', 'Amount Paid (PKR)'];
+    const rows = reports.periodVendorPaymentEntries.map(t => [
+      `"${t.displayDate}"`,
+      `"${(t.vendorName || '').replace(/"/g, '""')}"`,
+      `"${t.vendorPhone || ''}"`,
+      `"${(t.reference || '').replace(/"/g, '""')}"`,
+      `"${t.category || ''}"`,
+      `"${(t.description || '').replace(/"/g, '""')}"`,
+      t.amount || 0
+    ]);
+    const csvContent = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.setAttribute('download', `Vendor_Payments_${bName}_${startDate}_to_${endDate}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
 
   const exportStockMovementCSV = () => {
     const bName = (branches.find(b => b.id === activeBranchId)?.name || 'branch').replace(/[^a-zA-Z0-9]/g, '_');
@@ -1005,8 +1335,37 @@ export function Reports() {
               <Download className="w-4 h-4 mr-1.5" /> Export CSV
             </button>
           )}
+          {reportType === 'vendor_payments' && (
+            <button 
+              onClick={exportVendorPaymentsCSV} 
+              className="flex items-center px-3.5 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 rounded hover:bg-slate-50 dark:hover:bg-slate-800 transition font-medium text-xs sm:text-sm cursor-pointer"
+            >
+              <Download className="w-4 h-4 mr-1.5" /> Export CSV
+            </button>
+          )}
           <button 
-            onClick={() => printInvoice('report-print-content', reportType === 'stock_movement' ? 'Inventory Stock Movement Report' : 'Sales Report', 'a4')} 
+            onClick={() => {
+              const reportNames: Record<string, string> = {
+                stock_movement: 'Inventory_Stock_Movement_Report',
+                vendor_payables: 'Vendors_Outstanding_Balances_Report',
+                customer_receivables: 'Customers_Outstanding_Balances_Report',
+                vendor_payments: 'Monthly_Vendor_Payments_Report',
+                vendors: 'Vendor_Purchases_Report',
+                customers: 'Customer_Sales_Report',
+                vendor_items: 'Vendor_Detailed_Purchases_Report',
+                daily_sales: 'Daily_Sales_Report',
+                detailed_sales: 'Detailed_Sales_Report',
+                detailed_purchases: 'Detailed_Purchases_Report',
+                profitability: 'Profitability_Report',
+                advances: 'Employee_Advances_Report',
+                sales: 'Sales_Overview_Report',
+                items: 'Best_Selling_Items_Report',
+                categories: 'Sales_By_Category_Report',
+                payments: 'Sales_By_Payment_Method_Report'
+              };
+              const title = reportNames[reportType] || 'Business_Report';
+              printInvoice('report-print-content', title, 'a4');
+            }} 
             className="flex items-center px-4 py-2 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 rounded hover:bg-slate-800 dark:hover:bg-slate-200 transition font-medium text-xs sm:text-sm cursor-pointer"
           >
             <Printer className="w-4 h-4 mr-1.5" /> Print Report
@@ -1101,6 +1460,136 @@ export function Reports() {
           </div>
         )}
 
+        {reportType === 'vendor_payables' && (
+          <>
+            <div>
+              <label className="block text-[10px] uppercase tracking-widest text-slate-500 dark:text-slate-400 mb-1 font-bold">Filter By Status</label>
+              <select 
+                value={vendorPayableFilter} 
+                onChange={(e: any) => setVendorPayableFilter(e.target.value)} 
+                className="text-sm border border-slate-300 dark:border-slate-600 rounded px-2.5 py-1.5 bg-white dark:bg-slate-900"
+              >
+                <option value="all">All Vendors ({reports.vendorPayablesList.length})</option>
+                <option value="payable">Payables Only (ہم نے دینا ہے)</option>
+                <option value="advance">Advances Only (ہمارا ایڈوانس)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[10px] uppercase tracking-widest text-slate-500 dark:text-slate-400 mb-1 font-bold">Search Vendor</label>
+              <input 
+                type="text" 
+                placeholder="Search vendor name or phone..."
+                value={vendorPayableSearch}
+                onChange={(e) => setVendorPayableSearch(e.target.value)}
+                className="text-sm border border-slate-300 dark:border-slate-600 rounded px-2.5 py-1.5 bg-white dark:bg-slate-900 w-full md:w-56"
+              />
+            </div>
+          </>
+        )}
+
+        {reportType === 'customer_receivables' && (
+          <>
+            <div>
+              <label className="block text-[10px] uppercase tracking-widest text-slate-500 dark:text-slate-400 mb-1 font-bold">Filter By Status</label>
+              <select 
+                value={customerReceivableFilter} 
+                onChange={(e: any) => setCustomerReceivableFilter(e.target.value)} 
+                className="text-sm border border-slate-300 dark:border-slate-600 rounded px-2.5 py-1.5 bg-white dark:bg-slate-900"
+              >
+                <option value="all">All Customers ({reports.customerReceivablesList.length})</option>
+                <option value="receivable">Receivables Only (کسٹمر سے لینا ہے)</option>
+                <option value="advance">Advance / Prepaid (کسٹمر ایڈوانس)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[10px] uppercase tracking-widest text-slate-500 dark:text-slate-400 mb-1 font-bold">Search Customer</label>
+              <input 
+                type="text" 
+                placeholder="Search name, phone, city..."
+                value={customerReceivableSearch}
+                onChange={(e) => setCustomerReceivableSearch(e.target.value)}
+                className="text-sm border border-slate-300 dark:border-slate-600 rounded px-2.5 py-1.5 bg-white dark:bg-slate-900 w-full md:w-56"
+              />
+            </div>
+          </>
+        )}
+
+        {reportType === 'vendor_payments' && (
+          <>
+            <div>
+              <label className="block text-[10px] uppercase tracking-widest text-slate-500 dark:text-slate-400 mb-1 font-bold">Select Month (ماہانہ انتخاب)</label>
+              <select 
+                value={selectedPaymentMonth} 
+                onChange={(e) => handlePaymentMonthChange(e.target.value)}
+                className="text-sm border border-slate-300 dark:border-slate-600 rounded px-2.5 py-1.5 bg-white dark:bg-slate-900 font-medium"
+              >
+                <option value="custom">Custom Date Range (اپنی مرضی کی تاریخ)</option>
+                {monthsList.map(m => (
+                  <option key={m.value} value={m.value}>{m.label}</option>
+                ))}
+              </select>
+            </div>
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                onClick={() => setQuickPeriod('this_month')}
+                className="text-xs px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded font-medium border border-slate-300 dark:border-slate-600 transition cursor-pointer"
+              >
+                This Month
+              </button>
+              <button
+                type="button"
+                onClick={() => setQuickPeriod('last_month')}
+                className="text-xs px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded font-medium border border-slate-300 dark:border-slate-600 transition cursor-pointer"
+              >
+                Last Month
+              </button>
+            </div>
+            <div>
+              <label className="block text-[10px] uppercase tracking-widest text-slate-500 dark:text-slate-400 mb-1 font-bold">Select Vendor (وینڈر)</label>
+              <select 
+                value={vendorPaymentFilterVendor} 
+                onChange={(e) => setVendorPaymentFilterVendor(e.target.value)} 
+                className="text-sm border border-slate-300 dark:border-slate-600 rounded px-2.5 py-1.5 bg-white dark:bg-slate-900 max-w-[200px]"
+              >
+                <option value="ALL">All Vendors ({vendorsList.length})</option>
+                {vendorsList.map(v => (
+                  <option key={v.id} value={v.id}>{v.name}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[10px] uppercase tracking-widest text-slate-500 dark:text-slate-400 mb-1 font-bold">Search Payment / Ref</label>
+              <input 
+                type="text" 
+                placeholder="Search vendor, voucher, note..."
+                value={vendorPaymentSearch}
+                onChange={(e) => setVendorPaymentSearch(e.target.value)}
+                className="text-sm border border-slate-300 dark:border-slate-600 rounded px-2.5 py-1.5 bg-white dark:bg-slate-900 w-full md:w-56"
+              />
+            </div>
+            <div>
+              <label className="block text-[10px] uppercase tracking-widest text-slate-500 dark:text-slate-400 mb-1 font-bold">View Mode (طرزِ نمائش)</label>
+              <div className="flex rounded border border-slate-300 dark:border-slate-600 overflow-hidden bg-white dark:bg-slate-900">
+                <button
+                  type="button"
+                  onClick={() => setVendorPaymentViewMode('summary')}
+                  className={clsx("px-3 py-1.5 text-xs font-semibold transition cursor-pointer", vendorPaymentViewMode === 'summary' ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900" : "text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800")}
+                >
+                  Vendor Summary
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVendorPaymentViewMode('detailed')}
+                  className={clsx("px-3 py-1.5 text-xs font-semibold transition cursor-pointer border-l border-slate-300 dark:border-slate-600", vendorPaymentViewMode === 'detailed' ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900" : "text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800")}
+                >
+                  Transactions Log
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+
         {reportType === 'vendor_items' && (
           <div>
             <label className="block text-[10px] uppercase tracking-widest text-slate-500 dark:text-slate-400 mb-1 font-bold">Select Vendor</label>
@@ -1128,7 +1617,7 @@ export function Reports() {
       </div>
 
       <div className="flex border-b border-slate-200 dark:border-slate-700 print:hidden overflow-x-auto">
-        {( ['stock_movement', 'sales', 'daily_sales', 'detailed_sales', 'detailed_purchases', 'items', 'categories', 'payments', 'customers', 'vendors', 'vendor_items', 'profitability', 'advances'] as const).map(type => (
+        {( ['stock_movement', 'sales', 'daily_sales', 'detailed_sales', 'detailed_purchases', 'vendor_payables', 'vendor_payments', 'customer_receivables', 'vendors', 'customers', 'items', 'categories', 'payments', 'vendor_items', 'profitability', 'advances'] as const).map(type => (
           <button 
             key={type}
             onClick={() => setReportType(type)}
@@ -1141,11 +1630,14 @@ export function Reports() {
             {type === 'daily_sales' && 'Daily Sales Report'}
             {type === 'detailed_sales' && 'Detailed Sales (Bills)'}
             {type === 'detailed_purchases' && 'Detailed Purchases (Bills)'}
+            {type === 'vendor_payables' && 'Vendor Payables (وینڈرز واجبات)'}
+            {type === 'vendor_payments' && 'Vendor Payments (ماہانہ ادائیگیاں)'}
+            {type === 'customer_receivables' && 'Customer Receivables (کسٹمر وصولیاں)'}
+            {type === 'vendors' && 'Vendor Purchases (خریداری)'}
+            {type === 'customers' && 'Customer Sales (سیلز)'}
             {type === 'items' && 'Best Selling Items'}
             {type === 'categories' && 'Sales by Category'}
             {type === 'payments' && 'Sales by Payment Method'}
-            {type === 'customers' && 'Customer Report'}
-            {type === 'vendors' && 'Vendor Report'}
             {type === 'vendor_items' && 'Vendor Purchases (Detailed)'}
             {type === 'profitability' && 'Profitability by Item'}
             {type === 'advances' && 'Employee Advances'}
@@ -1164,11 +1656,14 @@ export function Reports() {
             {reportType === 'daily_sales' && 'Daily Sales Report'}
             {reportType === 'detailed_sales' && 'Detailed Sales (Bills)'}
             {reportType === 'detailed_purchases' && 'Detailed Purchases (Bills)'}
+            {reportType === 'vendor_payables' && 'Vendors Outstanding Balances Statement (وینڈرز واجبات کھاتہ)'}
+            {reportType === 'vendor_payments' && 'Monthly Vendor Payments Statement (ماہانہ وینڈرز ادائیگیاں رپورٹ)'}
+            {reportType === 'customer_receivables' && 'Customers Outstanding Balances Statement (کسٹمرز وصولیاں کھاتہ)'}
             {reportType === 'items' && 'Best Selling Items Report'}
             {reportType === 'categories' && 'Sales by Category Report'}
             {reportType === 'payments' && 'Sales by Payment Method'}
-            {reportType === 'customers' && 'Customer Sales Report'}
-            {reportType === 'vendors' && 'Vendor Purchases Report'}
+            {reportType === 'customers' && 'Customer Sales Report (سیلز رپورٹ)'}
+            {reportType === 'vendors' && 'Vendor Purchases Report (خریداری رپورٹ)'}
             {reportType === 'vendor_items' && 'Vendor Purchases (Detailed)'}
             {reportType === 'profitability' && 'Profitability Report'}
             {reportType === 'advances' && 'Employee Advance Report'}
@@ -1959,6 +2454,43 @@ export function Reports() {
 
         {reportType === 'payments' && (
           <div className="space-y-6">
+            {/* Clickable Payment Method Breakdown Boxes */}
+            {reports.paymentsReport.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 print:hidden">
+                {reports.paymentsReport.map((item, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => {
+                      setSelectedPaymentMethodModal(item.name);
+                      setPaymentDetailSearch('');
+                    }}
+                    className="text-left card p-4 hover:shadow-md hover:border-indigo-400 dark:hover:border-indigo-600 transition-all cursor-pointer group border border-slate-200 dark:border-slate-800"
+                    title={`Click to view all ${item.name} transactions`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 truncate">
+                        {item.name}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 shrink-0">
+                        {item.count.toLocaleString()} Bills
+                      </span>
+                    </div>
+                    <div className="text-xl font-black font-mono text-emerald-600 dark:text-emerald-400 mt-2">
+                      PKR {item.revenue.toLocaleString()}
+                    </div>
+                    <div className="mt-2 pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
+                      <span className="flex items-center gap-1">
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>View Entries Details</span>
+                      </span>
+                      <span className="group-hover:translate-x-0.5 transition-transform">&rarr;</span>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+
              <div className="card p-5 flex flex-col min-h-[350px] print:hidden">
               <div className="font-serif italic text-sm text-slate-600 dark:text-slate-300 mb-6 border-b border-slate-100 dark:border-slate-800/50 pb-2">Revenue by Payment Method</div>
               <div className="flex-1 w-full">
@@ -1975,8 +2507,9 @@ export function Reports() {
             </div>
 
             <div className="card">
-              <div className="p-5 border-b border-slate-100 dark:border-slate-800/50">
+              <div className="p-5 border-b border-slate-100 dark:border-slate-800/50 flex items-center justify-between">
                 <h3 className="font-semibold text-slate-800 dark:text-slate-100">Sales by Payment Method</h3>
+                <span className="text-xs text-slate-500 print:hidden">Click any row to view detailed entries</span>
               </div>
               <div className="overflow-x-auto print:overflow-visible">
                 <table className="w-full text-left border-collapse print:border-b-2 print:border-black">
@@ -1989,8 +2522,18 @@ export function Reports() {
                   </thead>
                   <tbody className="divide-y divide-slate-100 print:divide-black/20">
                     {reports.paymentsReport.map((item, index) => (
-                      <tr key={index} className="hover:bg-slate-50 dark:hover:bg-slate-800/50">
-                        <td className="px-6 py-4 text-sm font-medium text-slate-900 dark:text-slate-50">{item.name}</td>
+                      <tr
+                        key={index}
+                        onClick={() => {
+                          setSelectedPaymentMethodModal(item.name);
+                          setPaymentDetailSearch('');
+                        }}
+                        className="hover:bg-indigo-50/50 dark:hover:bg-slate-800/60 cursor-pointer transition-colors"
+                      >
+                        <td className="px-6 py-4 text-sm font-medium text-slate-900 dark:text-slate-50 flex items-center gap-2">
+                          <span>{item.name}</span>
+                          <span className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 print:hidden">Details &rarr;</span>
+                        </td>
                         <td className="px-6 py-4 text-sm text-right text-slate-600 dark:text-slate-300 font-mono">{item.count.toLocaleString()}</td>
                         <td className="px-6 py-4 text-sm text-right font-medium text-emerald-600 font-mono">PKR {item.revenue.toLocaleString()}</td>
                       </tr>
@@ -2040,6 +2583,301 @@ export function Reports() {
           </div>
         )}
 
+        {reportType === 'vendor_payables' && (() => {
+          const filteredVendors = reports.vendorPayablesList.filter(v => {
+            const matchesSearch = !vendorPayableSearch ||
+              v.name.toLowerCase().includes(vendorPayableSearch.toLowerCase()) ||
+              (v.phone && v.phone.includes(vendorPayableSearch));
+            if (!matchesSearch) return false;
+            if (vendorPayableFilter === 'payable') return v.balance < 0;
+            if (vendorPayableFilter === 'advance') return v.balance > 0;
+            return true;
+          });
+
+          return (
+            <div className="space-y-6">
+              {/* Summary Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="card p-5 bg-rose-50/50 dark:bg-rose-950/20 border-rose-200 dark:border-rose-900">
+                  <div className="text-xs font-bold text-rose-600 dark:text-rose-400 uppercase tracking-wider mb-1">
+                    Total Vendor Payables (وینڈرز کو دینا ہے)
+                  </div>
+                  <div className="text-2xl font-black text-rose-700 dark:text-rose-300 font-mono">
+                    PKR {reports.totalVendorPayablesOnly.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </div>
+                  <div className="text-[11px] text-rose-600/80 mt-1">
+                    {reports.vendorPayablesList.filter(v => v.balance < 0).length} vendors with outstanding due (Dashboard &amp; Statement Match)
+                  </div>
+                </div>
+
+                <div className="card p-5 bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900">
+                  <div className="text-xs font-bold text-emerald-600 dark:text-emerald-400 uppercase tracking-wider mb-1">
+                    Vendor Advance / Prepaid (ہمارا ایڈوانس)
+                  </div>
+                  <div className="text-2xl font-black text-emerald-700 dark:text-emerald-300 font-mono">
+                    PKR {reports.totalVendorAdvanceOnly.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </div>
+                  <div className="text-[11px] text-emerald-600/80 mt-1">
+                    {reports.vendorPayablesList.filter(v => v.balance > 0).length} vendors with advance credit
+                  </div>
+                </div>
+
+                <div className="card p-5 bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800">
+                  <div className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
+                    Net Vendor Position (خالص پوزیشن)
+                  </div>
+                  <div className={clsx("text-2xl font-black font-mono", (reports.totalVendorAdvanceOnly - reports.totalVendorPayablesOnly) >= 0 ? "text-emerald-600" : "text-rose-600")}>
+                    PKR {Math.abs(reports.totalVendorAdvanceOnly - reports.totalVendorPayablesOnly).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    <span className="text-xs font-medium ml-1.5 text-slate-500">
+                      {(reports.totalVendorAdvanceOnly - reports.totalVendorPayablesOnly) >= 0 ? '(Net Advance)' : '(Net Payable)'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-1">
+                    Total Active Vendors: {reports.vendorPayablesList.length}
+                  </div>
+                </div>
+              </div>
+
+              {/* Table */}
+              <div className="card">
+                <div className="p-5 border-b border-slate-100 dark:border-slate-800 flex justify-between items-center">
+                  <div>
+                    <h3 className="font-semibold text-slate-800 dark:text-slate-100">
+                      Vendor Payables &amp; Balances Statement (وینڈرز واجبات کھاتہ)
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      Showing {filteredVendors.length} of {reports.vendorPayablesList.length} vendors
+                    </p>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto print:overflow-visible">
+                  <table className="w-full text-left border-collapse print:border-b-2 print:border-black text-sm">
+                    <thead>
+                      <tr className="bg-slate-50 dark:bg-slate-800/50 text-slate-600 dark:text-slate-300 text-xs font-semibold uppercase tracking-wider print:bg-transparent print:text-black print:border-b-2 print:border-black">
+                        <th className="py-3 px-4 w-12 text-center">#</th>
+                        <th className="py-3 px-4">Vendor Name</th>
+                        <th className="py-3 px-4">Contact</th>
+                        <th className="py-3 px-4 text-center">Status</th>
+                        <th className="py-3 px-4 text-right">Balance (PKR)</th>
+                        <th className="py-3 px-4 text-center print:hidden">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800 print:divide-black/20">
+                      {filteredVendors.map((v, idx) => (
+                        <tr key={v.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/40">
+                          <td className="py-3 px-4 text-center font-mono text-slate-400 print:text-black">{idx + 1}</td>
+                          <td className="py-3 px-4 font-semibold text-slate-900 dark:text-slate-100 print:text-black">
+                            {v.name}
+                          </td>
+                          <td className="py-3 px-4 font-mono text-xs text-slate-600 dark:text-slate-400 print:text-black">
+                            {v.phone || '-'}
+                          </td>
+                          <td className="py-3 px-4 text-center">
+                            {v.balance < 0 ? (
+                              <span className="inline-block px-2 py-0.5 rounded text-xs font-bold bg-rose-100 text-rose-700 dark:bg-rose-950/40 dark:text-rose-400 border border-rose-200 dark:border-rose-900 print:border-black print:text-black">
+                                Payable (دینا ہے)
+                              </span>
+                            ) : v.balance > 0 ? (
+                              <span className="inline-block px-2 py-0.5 rounded text-xs font-bold bg-emerald-100 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-900 print:border-black print:text-black">
+                                Advance (ایڈوانس)
+                              </span>
+                            ) : (
+                              <span className="inline-block px-2 py-0.5 rounded text-xs font-medium bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                                Settled (برابر)
+                              </span>
+                            )}
+                          </td>
+                          <td className={clsx("py-3 px-4 text-right font-mono font-bold text-sm", v.balance < 0 ? "text-rose-600 dark:text-rose-400" : v.balance > 0 ? "text-emerald-600 dark:text-emerald-400" : "text-slate-500", "print:text-black")}>
+                            PKR {Math.abs(v.balance).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            {v.balance < 0 && <span className="text-[10px] font-normal ml-1 text-rose-600 print:text-black">(Payable)</span>}
+                            {v.balance > 0 && <span className="text-[10px] font-normal ml-1 text-emerald-600 print:text-black">(Advance)</span>}
+                          </td>
+                          <td className="py-3 px-4 text-center print:hidden">
+                            <button
+                              type="button"
+                              onClick={() => navigate('/ledger', { state: { viewMode: 'vendor', vendorId: v.id } })}
+                              className="text-xs text-sky-600 dark:text-sky-400 hover:underline font-medium"
+                            >
+                              View Ledger
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                      {filteredVendors.length === 0 && (
+                        <tr>
+                          <td colSpan={6} className="py-8 text-center text-slate-500 italic">
+                            No vendors found matching filter.
+                          </td>
+                        </tr>
+                      )}
+                      {filteredVendors.length > 0 && (
+                        <tr className="bg-slate-50 dark:bg-slate-800/60 font-bold border-t-2 border-slate-300 dark:border-slate-700 print:border-black">
+                          <td colSpan={3} className="py-3 px-4 text-right uppercase text-xs tracking-wider text-slate-800 dark:text-slate-200 print:text-black">
+                            Total Payable to Vendors (وینڈرز کو دینا ہے):
+                          </td>
+                          <td colSpan={2} className="py-3 px-4 text-right font-mono text-base text-rose-600 dark:text-rose-400 print:text-black">
+                            PKR {reports.totalVendorPayablesOnly.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </td>
+                          <td className="print:hidden"></td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
+        {reportType === 'customer_receivables' && (() => {
+          const filteredCustomers = reports.customerReceivablesList.filter(c => {
+            const matchesSearch = !customerReceivableSearch ||
+              c.name.toLowerCase().includes(customerReceivableSearch.toLowerCase()) ||
+              (c.phone && c.phone.includes(customerReceivableSearch)) ||
+              (c.city && c.city.toLowerCase().includes(customerReceivableSearch.toLowerCase()));
+            if (!matchesSearch) return false;
+            if (customerReceivableFilter === 'receivable') return c.balance < 0;
+            if (customerReceivableFilter === 'advance') return c.balance > 0;
+            return true;
+          });
+
+          return (
+            <div className="space-y-6">
+              {/* Summary Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="card p-5 bg-rose-50/50 dark:bg-rose-950/20 border-rose-200 dark:border-rose-900">
+                  <div className="text-xs font-bold text-rose-600 dark:text-rose-400 uppercase tracking-wider mb-1">
+                    Total Customer Receivables (کسٹمرز سے لینا ہے)
+                  </div>
+                  <div className="text-2xl font-black text-rose-700 dark:text-rose-300 font-mono">
+                    PKR {reports.totalCustomerReceivablesOnly.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </div>
+                  <div className="text-[11px] text-rose-600/80 mt-1">
+                    {reports.customerReceivablesList.filter(c => c.balance < 0).length} customers with outstanding due (Dashboard &amp; Statement Match)
+                  </div>
+                </div>
+
+                <div className="card p-5 bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900">
+                  <div className="text-xs font-bold text-emerald-600 dark:text-emerald-400 uppercase tracking-wider mb-1">
+                    Customer Advances / Prepaid (کسٹمر کا ایڈوانس)
+                  </div>
+                  <div className="text-2xl font-black text-emerald-700 dark:text-emerald-300 font-mono">
+                    PKR {reports.totalCustomerAdvanceOnly.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </div>
+                  <div className="text-[11px] text-emerald-600/80 mt-1">
+                    {reports.customerReceivablesList.filter(c => c.balance > 0).length} customers with advance credit
+                  </div>
+                </div>
+
+                <div className="card p-5 bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800">
+                  <div className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
+                    Net Customer Position (خالص وصولی)
+                  </div>
+                  <div className={clsx("text-2xl font-black font-mono", (reports.totalCustomerReceivablesOnly - reports.totalCustomerAdvanceOnly) >= 0 ? "text-rose-600" : "text-emerald-600")}>
+                    PKR {Math.abs(reports.totalCustomerReceivablesOnly - reports.totalCustomerAdvanceOnly).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    <span className="text-xs font-medium ml-1.5 text-slate-500">
+                      {(reports.totalCustomerReceivablesOnly - reports.totalCustomerAdvanceOnly) >= 0 ? '(Net Receivable)' : '(Net Customer Advance)'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-1">
+                    Total Active Customers: {reports.customerReceivablesList.length}
+                  </div>
+                </div>
+              </div>
+
+              {/* Table */}
+              <div className="card">
+                <div className="p-5 border-b border-slate-100 dark:border-slate-800 flex justify-between items-center">
+                  <div>
+                    <h3 className="font-semibold text-slate-800 dark:text-slate-100">
+                      Customer Receivables &amp; Balances Statement (کسٹمر وصولیاں کھاتہ)
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      Showing {filteredCustomers.length} of {reports.customerReceivablesList.length} customers
+                    </p>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto print:overflow-visible">
+                  <table className="w-full text-left border-collapse print:border-b-2 print:border-black text-sm">
+                    <thead>
+                      <tr className="bg-slate-50 dark:bg-slate-800/50 text-slate-600 dark:text-slate-300 text-xs font-semibold uppercase tracking-wider print:bg-transparent print:text-black print:border-b-2 print:border-black">
+                        <th className="py-3 px-4 w-12 text-center">#</th>
+                        <th className="py-3 px-4">Customer Name</th>
+                        <th className="py-3 px-4">Contact &amp; City</th>
+                        <th className="py-3 px-4 text-center">Status</th>
+                        <th className="py-3 px-4 text-right">Balance (PKR)</th>
+                        <th className="py-3 px-4 text-center print:hidden">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800 print:divide-black/20">
+                      {filteredCustomers.map((c, idx) => (
+                        <tr key={c.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/40">
+                          <td className="py-3 px-4 text-center font-mono text-slate-400 print:text-black">{idx + 1}</td>
+                          <td className="py-3 px-4 font-semibold text-slate-900 dark:text-slate-100 print:text-black">
+                            {c.name}
+                          </td>
+                          <td className="py-3 px-4 font-mono text-xs text-slate-600 dark:text-slate-400 print:text-black">
+                            {[c.phone, c.city].filter(Boolean).join(' • ') || '-'}
+                          </td>
+                          <td className="py-3 px-4 text-center">
+                            {c.balance < 0 ? (
+                              <span className="inline-block px-2 py-0.5 rounded text-xs font-bold bg-rose-100 text-rose-700 dark:bg-rose-950/40 dark:text-rose-400 border border-rose-200 dark:border-rose-900 print:border-black print:text-black">
+                                Receivable (لینا ہے)
+                              </span>
+                            ) : c.balance > 0 ? (
+                              <span className="inline-block px-2 py-0.5 rounded text-xs font-bold bg-emerald-100 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-900 print:border-black print:text-black">
+                                Advance (ایڈوانس)
+                              </span>
+                            ) : (
+                              <span className="inline-block px-2 py-0.5 rounded text-xs font-medium bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                                Settled (برابر)
+                              </span>
+                            )}
+                          </td>
+                          <td className={clsx("py-3 px-4 text-right font-mono font-bold text-sm", c.balance < 0 ? "text-rose-600 dark:text-rose-400" : c.balance > 0 ? "text-emerald-600 dark:text-emerald-400" : "text-slate-500", "print:text-black")}>
+                            PKR {Math.abs(c.balance).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            {c.balance < 0 && <span className="text-[10px] font-normal ml-1 text-rose-600 print:text-black">(Due)</span>}
+                            {c.balance > 0 && <span className="text-[10px] font-normal ml-1 text-emerald-600 print:text-black">(Advance)</span>}
+                          </td>
+                          <td className="py-3 px-4 text-center print:hidden">
+                            <button
+                              type="button"
+                              onClick={() => navigate('/ledger', { state: { viewMode: 'customer', customerId: c.id } })}
+                              className="text-xs text-sky-600 dark:text-sky-400 hover:underline font-medium"
+                            >
+                              View Ledger
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                      {filteredCustomers.length === 0 && (
+                        <tr>
+                          <td colSpan={6} className="py-8 text-center text-slate-500 italic">
+                            No customers found matching filter.
+                          </td>
+                        </tr>
+                      )}
+                      {filteredCustomers.length > 0 && (
+                        <tr className="bg-slate-50 dark:bg-slate-800/60 font-bold border-t-2 border-slate-300 dark:border-slate-700 print:border-black">
+                          <td colSpan={3} className="py-3 px-4 text-right uppercase text-xs tracking-wider text-slate-800 dark:text-slate-200 print:text-black">
+                            Total Receivables from Customers (کسٹمرز سے لینا ہے):
+                          </td>
+                          <td colSpan={2} className="py-3 px-4 text-right font-mono text-base text-rose-600 dark:text-rose-400 print:text-black">
+                            PKR {reports.totalCustomerReceivablesOnly.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </td>
+                          <td className="print:hidden"></td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
         {reportType === 'vendors' && (
           <div className="card">
             <div className="p-5 border-b border-slate-100 dark:border-slate-800/50">
@@ -2072,6 +2910,352 @@ export function Reports() {
             </div>
           </div>
         )}
+        
+        {reportType === 'vendor_payments' && (() => {
+          const filteredVendorSummaries = reports.vendorPaymentSummaryList.filter(v => {
+            if (vendorPaymentFilterVendor !== 'ALL' && v.vendorId !== vendorPaymentFilterVendor && v.vendorName !== vendorPaymentFilterVendor) {
+              return false;
+            }
+            if (vendorPaymentSearch.trim()) {
+              const q = vendorPaymentSearch.toLowerCase().trim();
+              const inName = v.vendorName.toLowerCase().includes(q);
+              const inPhone = v.vendorPhone.includes(q);
+              const inTx = v.transactions.some(t => (t.reference && t.reference.toLowerCase().includes(q)) || (t.description && t.description.toLowerCase().includes(q)));
+              if (!inName && !inPhone && !inTx) return false;
+            }
+            return true;
+          });
+
+          const filteredTransactionsList = reports.periodVendorPaymentEntries.filter(t => {
+            if (vendorPaymentFilterVendor !== 'ALL' && t.vendorId !== vendorPaymentFilterVendor && t.vendorName !== vendorPaymentFilterVendor) {
+              return false;
+            }
+            if (vendorPaymentSearch.trim()) {
+              const q = vendorPaymentSearch.toLowerCase().trim();
+              const inName = t.vendorName.toLowerCase().includes(q);
+              const inPhone = t.vendorPhone.includes(q);
+              const inRef = t.reference.toLowerCase().includes(q);
+              const inDesc = t.description.toLowerCase().includes(q);
+              if (!inName && !inPhone && !inRef && !inDesc) return false;
+            }
+            return true;
+          });
+
+          const totalFilteredPaid = filteredVendorSummaries.reduce((sum, v) => sum + v.totalPaid, 0);
+
+          return (
+            <div className="space-y-6">
+              {/* Summary Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="card p-5 bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900">
+                  <div className="text-xs font-bold text-emerald-600 dark:text-emerald-400 uppercase tracking-wider mb-1">
+                    Total Vendor Payments (کل ادا شدہ رقم)
+                  </div>
+                  <div className="text-2xl font-black text-emerald-700 dark:text-emerald-300 font-mono">
+                    PKR {reports.totalVendorPaidInPeriod.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </div>
+                  <div className="text-[11px] text-emerald-600/80 mt-1">
+                    {reports.vendorPaymentSummaryList.length} vendors paid in this period
+                  </div>
+                </div>
+
+                <div className="card p-5 bg-sky-50/50 dark:bg-sky-950/20 border-sky-200 dark:border-sky-900">
+                  <div className="text-xs font-bold text-sky-600 dark:text-sky-400 uppercase tracking-wider mb-1">
+                    Payment Vouchers (ادائیگی واؤچرز)
+                  </div>
+                  <div className="text-2xl font-black text-sky-700 dark:text-sky-300 font-mono">
+                    {reports.totalVendorPaymentTransactions} Entries
+                  </div>
+                  <div className="text-[11px] text-sky-600/80 mt-1">
+                    Total payment transactions recorded
+                  </div>
+                </div>
+
+                <div className="card p-5 bg-indigo-50/50 dark:bg-indigo-950/20 border-indigo-200 dark:border-indigo-900">
+                  <div className="text-xs font-bold text-indigo-600 dark:text-indigo-400 uppercase tracking-wider mb-1">
+                    Top Paid Vendor (سب سے زیادہ ادائیگی)
+                  </div>
+                  <div className="text-xl font-black text-indigo-700 dark:text-indigo-300 truncate font-mono">
+                    {reports.topPaidVendor ? reports.topPaidVendor.vendorName : 'None'}
+                  </div>
+                  <div className="text-[11px] text-indigo-600/80 mt-1 font-mono font-bold">
+                    {reports.topPaidVendor ? `PKR ${reports.topPaidVendor.totalPaid.toLocaleString()}` : '-'}
+                  </div>
+                </div>
+
+                <div className="card p-5 bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800">
+                  <div className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
+                    Selected Month / Period (منتخب مدت)
+                  </div>
+                  <div className="text-base font-bold text-slate-800 dark:text-slate-100 font-mono">
+                    {safeFormat(new Date(startDate), 'dd MMM yyyy')}
+                  </div>
+                  <div className="text-xs text-slate-500 font-mono">
+                    to {safeFormat(new Date(endDate), 'dd MMM yyyy')}
+                  </div>
+                </div>
+              </div>
+
+              {/* Main Content Area */}
+              {vendorPaymentViewMode === 'summary' ? (
+                <div className="card">
+                  <div className="p-5 border-b border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
+                    <div>
+                      <h3 className="font-semibold text-slate-800 dark:text-slate-100 text-base">
+                        Monthly Vendor Payments Summary (ماہانہ وینڈرز ادائیگیاں خلاصہ)
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        Showing payments made to {filteredVendorSummaries.length} vendors in the selected period
+                      </p>
+                    </div>
+                    <div className="text-xs font-semibold px-3 py-1.5 rounded-full bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-mono print:hidden">
+                      Period Total: PKR {totalFilteredPaid.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto print:overflow-visible">
+                    <table className="w-full text-left border-collapse print:border-b-2 print:border-black text-sm">
+                      <thead>
+                        <tr className="bg-slate-50 dark:bg-slate-800/50 text-slate-600 dark:text-slate-300 text-xs font-semibold uppercase tracking-wider print:bg-transparent print:text-black print:border-b-2 print:border-black">
+                          <th className="py-3 px-4 w-12 text-center">#</th>
+                          <th className="py-3 px-4">Vendor Name (وینڈر کا نام)</th>
+                          <th className="py-3 px-4">Contact Phone</th>
+                          <th className="py-3 px-4 text-center"># Payments</th>
+                          <th className="py-3 px-4 text-right">Total Paid (اس ماہ ادا رقم)</th>
+                          <th className="py-3 px-4 text-right">Current Balance (موجودہ بقایا)</th>
+                          <th className="py-3 px-4 text-center print:hidden">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800 print:divide-black/20">
+                        {filteredVendorSummaries.map((v, idx) => {
+                          const isExpanded = expandedVendorPaymentId === v.vendorId;
+                          return (
+                            <React.Fragment key={v.vendorId || idx}>
+                              <tr 
+                                onClick={() => setExpandedVendorPaymentId(isExpanded ? null : v.vendorId)}
+                                className="hover:bg-slate-50/60 dark:hover:bg-slate-800/50 transition-colors cursor-pointer"
+                              >
+                                <td className="py-3.5 px-4 text-center font-mono text-slate-400 print:text-black">
+                                  {idx + 1}
+                                </td>
+                                <td className="py-3.5 px-4 font-semibold text-slate-900 dark:text-slate-100 print:text-black">
+                                  <div className="flex items-center gap-1.5">
+                                    <span>{v.vendorName}</span>
+                                    {isExpanded ? (
+                                      <ChevronUp className="w-3.5 h-3.5 text-slate-400 print:hidden" />
+                                    ) : (
+                                      <ChevronDown className="w-3.5 h-3.5 text-slate-400 print:hidden" />
+                                    )}
+                                  </div>
+                                </td>
+                                <td className="py-3.5 px-4 font-mono text-xs text-slate-600 dark:text-slate-400 print:text-black">
+                                  {v.vendorPhone || '-'}
+                                </td>
+                                <td className="py-3.5 px-4 text-center font-mono text-xs">
+                                  <span className="inline-block px-2.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold border border-slate-200 dark:border-slate-700 print:border-none">
+                                    {v.paymentsCount}
+                                  </span>
+                                </td>
+                                <td className="py-3.5 px-4 text-right font-mono font-bold text-emerald-600 dark:text-emerald-400 print:text-black text-sm">
+                                  PKR {v.totalPaid.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                </td>
+                                <td className="py-3.5 px-4 text-right font-mono text-xs">
+                                  {v.currentBalance < 0 ? (
+                                    <span className="text-rose-600 dark:text-rose-400 font-bold print:text-black">
+                                      Payable: PKR {Math.abs(v.currentBalance).toLocaleString()}
+                                    </span>
+                                  ) : v.currentBalance > 0 ? (
+                                    <span className="text-emerald-600 dark:text-emerald-400 font-bold print:text-black">
+                                      Advance: PKR {v.currentBalance.toLocaleString()}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-400">Settled (0)</span>
+                                  )}
+                                </td>
+                                <td className="py-3.5 px-4 text-center print:hidden" onClick={(e) => e.stopPropagation()}>
+                                  <div className="flex items-center justify-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => setExpandedVendorPaymentId(isExpanded ? null : v.vendorId)}
+                                      className="text-xs px-2.5 py-1 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded font-medium transition cursor-pointer"
+                                    >
+                                      {isExpanded ? 'Hide' : 'Details'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => navigate('/ledger', { state: { viewMode: 'vendor', vendorId: v.vendorId } })}
+                                      className="text-xs text-sky-600 dark:text-sky-400 hover:underline font-medium inline-flex items-center"
+                                      title="Open full ledger for this vendor"
+                                    >
+                                      Ledger
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+
+                              {/* Expanded Row showing transactions */}
+                              {isExpanded && (
+                                <tr className="bg-slate-50/80 dark:bg-slate-850/60 print:table-row">
+                                  <td colSpan={7} className="p-3 sm:p-4 border-y border-slate-200 dark:border-slate-700 print:border-black">
+                                    <div className="bg-white dark:bg-slate-900 rounded border border-slate-200 dark:border-slate-700 p-3 shadow-xs print:shadow-none print:border-black">
+                                      <div className="flex justify-between items-center mb-2 pb-1 border-b border-slate-100 dark:border-slate-800 print:border-black">
+                                        <span className="text-xs font-bold text-slate-700 dark:text-slate-200 uppercase tracking-wider">
+                                          Payment Transactions for {v.vendorName} ({v.transactions.length})
+                                        </span>
+                                        <span className="text-xs font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                                          Total: PKR {v.totalPaid.toLocaleString()}
+                                        </span>
+                                      </div>
+                                      <table className="w-full text-left text-xs border-collapse">
+                                        <thead>
+                                          <tr className="text-slate-500 uppercase border-b border-slate-200 dark:border-slate-700 print:border-black">
+                                            <th className="py-1.5 px-2">Date &amp; Time</th>
+                                            <th className="py-1.5 px-2">Reference / Voucher</th>
+                                            <th className="py-1.5 px-2">Category</th>
+                                            <th className="py-1.5 px-2">Description / Remarks</th>
+                                            <th className="py-1.5 px-2 text-right">Amount (PKR)</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800 print:divide-black/20">
+                                          {v.transactions.map((tx, tIdx) => (
+                                            <tr key={tx.id || tIdx} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                                              <td className="py-1.5 px-2 font-mono text-slate-600 dark:text-slate-300">
+                                                {tx.displayDate}
+                                              </td>
+                                              <td className="py-1.5 px-2 font-mono font-medium text-slate-800 dark:text-slate-200">
+                                                {tx.reference || '-'}
+                                              </td>
+                                              <td className="py-1.5 px-2 text-slate-500">
+                                                <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-semibold">
+                                                  {tx.category}
+                                                </span>
+                                              </td>
+                                              <td className="py-1.5 px-2 text-slate-600 dark:text-slate-400">
+                                                {tx.description || '-'}
+                                              </td>
+                                              <td className="py-1.5 px-2 text-right font-mono font-bold text-emerald-600 dark:text-emerald-400 print:text-black">
+                                                PKR {tx.amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                              </td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  </td>
+                                </tr>
+                              )}
+                            </React.Fragment>
+                          );
+                        })}
+
+                        {filteredVendorSummaries.length === 0 && (
+                          <tr>
+                            <td colSpan={7} className="py-10 text-center text-slate-500 dark:text-slate-400 italic">
+                              No payments recorded for vendors in the selected month/period.
+                            </td>
+                          </tr>
+                        )}
+
+                        {filteredVendorSummaries.length > 0 && (
+                          <tr className="bg-slate-100/80 dark:bg-slate-800 font-bold border-t-2 border-slate-300 dark:border-slate-700 print:border-black">
+                            <td colSpan={4} className="py-3 px-4 text-right uppercase text-xs tracking-wider text-slate-900 dark:text-slate-100 print:text-black">
+                              Total Payments to Vendors (وینڈرز کو کل ادا شدہ رقم):
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono text-base text-emerald-600 dark:text-emerald-400 print:text-black">
+                              PKR {totalFilteredPaid.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </td>
+                            <td colSpan={2} className="print:hidden"></td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ) : (
+                /* Detailed Transactions Log */
+                <div className="card">
+                  <div className="p-5 border-b border-slate-100 dark:border-slate-800 flex justify-between items-center">
+                    <div>
+                      <h3 className="font-semibold text-slate-800 dark:text-slate-100 text-base">
+                        Vendor Payment Transactions Log (تمام ادائیگیاں - تفصیلی لاگ)
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        {filteredTransactionsList.length} total payment transactions in this period
+                      </p>
+                    </div>
+                    <div className="text-xs font-semibold px-3 py-1.5 rounded-full bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-mono">
+                      Total Paid: PKR {totalFilteredPaid.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto print:overflow-visible">
+                    <table className="w-full text-left border-collapse print:border-b-2 print:border-black text-sm">
+                      <thead>
+                        <tr className="bg-slate-50 dark:bg-slate-800/50 text-slate-600 dark:text-slate-300 text-xs font-semibold uppercase tracking-wider print:bg-transparent print:text-black print:border-b-2 print:border-black">
+                          <th className="py-3 px-4 w-12 text-center">#</th>
+                          <th className="py-3 px-4">Date &amp; Time</th>
+                          <th className="py-3 px-4">Vendor Name</th>
+                          <th className="py-3 px-4">Reference / Voucher</th>
+                          <th className="py-3 px-4">Category</th>
+                          <th className="py-3 px-4">Description / Remarks</th>
+                          <th className="py-3 px-4 text-right">Amount (PKR)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800 print:divide-black/20">
+                        {filteredTransactionsList.map((tx, idx) => (
+                          <tr key={tx.id || idx} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/40">
+                            <td className="py-3 px-4 text-center font-mono text-slate-400 print:text-black">
+                              {idx + 1}
+                            </td>
+                            <td className="py-3 px-4 font-mono text-xs text-slate-600 dark:text-slate-400 print:text-black whitespace-nowrap">
+                              {tx.displayDate}
+                            </td>
+                            <td className="py-3 px-4 font-semibold text-slate-900 dark:text-slate-100 print:text-black">
+                              {tx.vendorName}
+                            </td>
+                            <td className="py-3 px-4 font-mono text-xs font-medium text-slate-700 dark:text-slate-300 print:text-black">
+                              {tx.reference || '-'}
+                            </td>
+                            <td className="py-3 px-4 text-xs text-slate-500">
+                              <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[11px] font-medium border border-slate-200 dark:border-slate-700 print:border-none">
+                                {tx.category}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-400">
+                              {tx.description || '-'}
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono font-bold text-emerald-600 dark:text-emerald-400 print:text-black text-sm whitespace-nowrap">
+                              PKR {tx.amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </td>
+                          </tr>
+                        ))}
+
+                        {filteredTransactionsList.length === 0 && (
+                          <tr>
+                            <td colSpan={7} className="py-10 text-center text-slate-500 italic">
+                              No payment transactions recorded for vendors in this period.
+                            </td>
+                          </tr>
+                        )}
+
+                        {filteredTransactionsList.length > 0 && (
+                          <tr className="bg-slate-100/80 dark:bg-slate-800 font-bold border-t-2 border-slate-300 dark:border-slate-700 print:border-black">
+                            <td colSpan={6} className="py-3 px-4 text-right uppercase text-xs tracking-wider text-slate-900 dark:text-slate-100 print:text-black">
+                              Total Payments to Vendors (وینڈرز کو کل ادا شدہ رقم):
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono text-base text-emerald-600 dark:text-emerald-400 print:text-black">
+                              PKR {totalFilteredPaid.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
         
         {reportType === 'vendor_items' && (
           <div className="space-y-6">
@@ -2277,6 +3461,150 @@ export function Reports() {
           </div>
         )}
       </div>
+
+      {/* Payment Method Transactions Detail Modal */}
+      {selectedPaymentMethodModal && (() => {
+        const matchingSales = (reports.filteredSales || [])
+          .filter((s: any) => (s.paymentMethod || 'Cash') === selectedPaymentMethodModal)
+          .filter((s: any) => {
+            if (!paymentDetailSearch.trim()) return true;
+            const q = paymentDetailSearch.toLowerCase();
+            return (
+              (s.invoiceNo || s.id || '').toLowerCase().includes(q) ||
+              (s.customerName || '').toLowerCase().includes(q) ||
+              (s.paymentAccount || s.advancePaymentAccount || '').toLowerCase().includes(q) ||
+              (s.advanceTrxId || s.trxId || '').toLowerCase().includes(q) ||
+              (s.onlineEmployeeName || s.salesmanName || '').toLowerCase().includes(q)
+            );
+          })
+          .sort((a: any, b: any) => getDocTimestamp(b) - getDocTimestamp(a));
+
+        const totalNet = matchingSales.reduce((acc: number, s: any) => acc + (s.transactionType === 'Return' ? -Math.abs(s.total || 0) : (s.total || 0)), 0);
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs print:hidden"
+            onClick={() => setSelectedPaymentMethodModal(null)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-5xl max-h-[90vh] flex flex-col border border-slate-200 dark:border-slate-800 overflow-hidden"
+            >
+              <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50">
+                <div className="flex items-center gap-3">
+                  <div className="w-9 h-9 rounded-lg bg-indigo-600 text-white flex items-center justify-center">
+                    <CreditCard className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
+                      {selectedPaymentMethodModal} — Payment Entries Details
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      {matchingSales.length} Transactions &bull; Total: PKR {totalNet.toLocaleString()}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedPaymentMethodModal(null)}
+                  className="p-2 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+                <div className="relative w-full max-w-sm">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={paymentDetailSearch}
+                    onChange={(e) => setPaymentDetailSearch(e.target.value)}
+                    placeholder="Search invoice #, customer, account, Trx ID..."
+                    className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => printInvoice('reports-payment-detail-print', `Payment_Details_${selectedPaymentMethodModal}`, 'a4')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold cursor-pointer shrink-0"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Print List</span>
+                </button>
+              </div>
+
+              <div className="overflow-y-auto flex-1">
+                <div id="reports-payment-detail-print">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="sticky top-0 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 uppercase text-[10px] font-bold border-b border-slate-200 dark:border-slate-700">
+                      <tr>
+                        <th className="py-3 px-4">#</th>
+                        <th className="py-3 px-3">Date & Time</th>
+                        <th className="py-3 px-3">Invoice #</th>
+                        <th className="py-3 px-3">Type</th>
+                        <th className="py-3 px-3">Customer</th>
+                        <th className="py-3 px-3">Account / Trx ID</th>
+                        <th className="py-3 px-3">Staff</th>
+                        <th className="py-3 px-4 text-right">Amount (PKR)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
+                      {matchingSales.map((s: any, i: number) => {
+                        const net = s.transactionType === 'Return' ? -Math.abs(s.total || 0) : (s.total || 0);
+                        const acc = s.advancePaymentAccount || s.paymentAccount || s.paymentMethod || 'Cash';
+                        const trx = s.advanceTrxId || s.trxId || '';
+                        return (
+                          <tr key={s.id || i} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                            <td className="py-2.5 px-4 font-mono text-slate-400">{i + 1}</td>
+                            <td className="py-2.5 px-3 font-mono whitespace-nowrap text-slate-600 dark:text-slate-300">
+                              {safeFormat(new Date(getDocTimestamp(s)), 'dd MMM yyyy, hh:mm a')}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono font-bold text-slate-900 dark:text-slate-100">
+                              #{s.invoiceNo || s.id?.slice(-6).toUpperCase()}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              {s.saleType === 'Online' ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-100 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300">
+                                  <Globe className="w-3 h-3" /> Online
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                  <Store className="w-3 h-3" /> In-Store
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 font-medium text-slate-800 dark:text-slate-200">
+                              {s.customerName || 'Walk-in'}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-600 dark:text-slate-300">
+                              <span className="font-semibold">{acc}</span>
+                              {trx && <span className="ml-1.5 font-mono text-[10px] text-sky-600">({trx})</span>}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-600 dark:text-slate-300">
+                              {s.onlineEmployeeName || s.salesmanName || '-'}
+                            </td>
+                            <td className={`py-2.5 px-4 text-right font-mono font-bold ${net < 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
+                              PKR {net.toLocaleString()}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      {matchingSales.length === 0 && (
+                        <tr>
+                          <td colSpan={8} className="py-10 text-center text-slate-400">
+                            No matching entries found.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

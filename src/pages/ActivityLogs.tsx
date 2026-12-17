@@ -4,6 +4,7 @@ import { useBranch } from '../context/BranchContext';
 import { db, safeCollectionSnapshot } from '../lib/firebase';
 import { collection, query, orderBy, limit, deleteDoc, doc, getDocs } from '../lib/customFirestore';
 import { ActivityLog, LogCategory, formatDateStr, format24HourTime, recordActivityLog } from '../lib/activityLogger';
+import { subscribeMidnightOrResume } from '../lib/utils';
 import { 
   History, 
   Search, 
@@ -52,6 +53,20 @@ export function ActivityLogs() {
   // Selected log for detailed view
   const [selectedLog, setSelectedLog] = useState<ActivityLog | null>(null);
   const [isClearing, setIsClearing] = useState(false);
+  const [dayTick, setDayTick] = useState(0);
+  const logsTodayRef = React.useRef(formatDateStr(new Date()));
+
+  useEffect(() => {
+    return subscribeMidnightOrResume(() => {
+      setDayTick((t) => t + 1);
+      const curToday = formatDateStr(new Date());
+      if (curToday !== logsTodayRef.current) {
+        const prevToday = logsTodayRef.current;
+        logsTodayRef.current = curToday;
+        setEndDate((prev) => (prev === prevToday ? curToday : prev));
+      }
+    });
+  }, []);
 
   useEffect(() => {
     // Listen to real-time activity_logs collection
@@ -155,7 +170,7 @@ export function ActivityLogs() {
 
       return true;
     });
-  }, [logs, selectedUserEmail, selectedCategory, dateFilterMode, startDate, endDate, selectedBranch, searchQuery]);
+  }, [logs, selectedUserEmail, selectedCategory, dateFilterMode, startDate, endDate, selectedBranch, searchQuery, dayTick]);
 
   // Summary Metrics
   const metrics = useMemo(() => {
@@ -172,7 +187,7 @@ export function ActivityLogs() {
       sales24h: salesCount24h,
       inventory24h: inventoryCount24h,
     };
-  }, [logs, filteredLogs]);
+  }, [logs, filteredLogs, dayTick]);
 
   // Export CSV
   const handleExportCSV = () => {

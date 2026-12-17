@@ -74,10 +74,6 @@ export function InstallPWA({ className = '' }: { className?: string }) {
 
   if (!supportsPWA) return null;
 
-  const openInNewTab = () => {
-    window.open(window.location.href, '_blank');
-  };
-
   return (
     <>
       <button
@@ -123,13 +119,15 @@ export function InstallPWA({ className = '' }: { className?: string }) {
                     </p>
                   </div>
                 </div>
-                <button
-                  onClick={openInNewTab}
+                <a
+                  href={typeof window !== 'undefined' ? window.location.href : '/'}
+                  target="_blank"
+                  rel="noopener noreferrer"
                   className="mt-6 w-full flex items-center justify-center gap-3 py-4 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-sm font-bold transition-all shadow-lg shadow-blue-600/20 active:scale-95 cursor-pointer"
                 >
                   <ExternalLink size={18} />
-                  <span>Open in New Tab & Install</span>
-                </button>
+                  <span>Open in New Tab &amp; Install</span>
+                </a>
               </div>
             )}
 

@@ -2,11 +2,14 @@ import React, { useState, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useBranch } from '../context/BranchContext';
 import { useSettings } from '../context/SettingsContext';
-import { collection, where, orderBy, limit, addDoc, setDoc, updateDoc, deleteDoc, getDocs, getDoc, runTransaction, writeBatch, onSnapshot, query } from '../lib/customFirestore';
+import { collection, where, orderBy, limit, addDoc, setDoc, updateDoc, deleteDoc, getDocs, getDoc, runTransaction, writeBatch, onSnapshot, query, doc } from '../lib/customFirestore';
 import { db, safeGetDocs, safeCollectionSnapshot } from '../lib/firebase';
 import { Link, useNavigate } from 'react-router';
-import { Settings, Save, X, Calendar, Lock, Eye, EyeOff, Printer, TrendingDown, Receipt, ExternalLink } from 'lucide-react';
+import { Settings, Save, X, Calendar, Lock, Eye, EyeOff, Printer, TrendingDown, TrendingUp, BarChart3, Wallet, Package, ShoppingBag, ArrowDownLeft, Landmark, CreditCard, Receipt, ExternalLink, Search, Coins, Edit2, Banknote, ArrowDownRight, ArrowUpRight } from 'lucide-react';
+import toast from 'react-hot-toast';
 import { startOfMonth, endOfMonth, startOfDay, parse, format, isValid } from 'date-fns';
+import { calculateCashDrawer, resolveOpeningGallaForDate } from '../lib/cashDrawer';
+import { verifyFeaturePin } from '../lib/verifyFeaturePin';
 
 const safeFormat = (date: any, formatStr: string) => {
   if (!date) return '';
@@ -42,6 +45,7 @@ export function Dashboard() {
   const [vendors, setVendors] = useState<any[]>([]);
   const [customers, setCustomers] = useState<any[]>([]);
   const [ledgerEntries, setLedgerEntries] = useState<any[]>([]);
+  const [ownerTransactions, setOwnerTransactions] = useState<any[]>([]);
   const [purchases, setPurchases] = useState<any[]>([]);
   const [onlineEmployees, setOnlineEmployees] = useState<any[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -51,6 +55,115 @@ export function Dashboard() {
   const todayDateStr = `${now.getFullYear()}-${(now.getMonth() + 1).toString().padStart(2, '0')}-${now.getDate().toString().padStart(2, '0')}`;
   const [selectedDailyDateStr, setSelectedDailyDateStr] = useState<string>(todayDateStr);
   const [selectedMonthStr, setSelectedMonthStr] = useState(`${now.getFullYear()}-${(now.getMonth() + 1).toString().padStart(2, '0')}`);
+  const dashTodayRef = React.useRef(todayDateStr);
+
+  useEffect(() => {
+    const syncTodayDates = () => {
+      const d = new Date();
+      const curToday = `${d.getFullYear()}-${(d.getMonth() + 1).toString().padStart(2, '0')}-${d.getDate().toString().padStart(2, '0')}`;
+      if (curToday !== dashTodayRef.current) {
+        const prevToday = dashTodayRef.current;
+        dashTodayRef.current = curToday;
+        setSelectedDailyDateStr((prev) => (prev === prevToday ? curToday : prev));
+        const curMonth = `${d.getFullYear()}-${(d.getMonth() + 1).toString().padStart(2, '0')}`;
+        const prevMonth = prevToday.slice(0, 7);
+        setSelectedMonthStr((prev) => (prev === prevMonth ? curMonth : prev));
+      }
+    };
+    const timer = setInterval(syncTodayDates, 60_000);
+    const onResume = () => {
+      if (typeof document === 'undefined' || !document.hidden) syncTodayDates();
+    };
+    window.addEventListener('focus', onResume);
+    window.addEventListener('pageshow', onResume);
+    document.addEventListener('visibilitychange', onResume);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', onResume);
+      window.removeEventListener('pageshow', onResume);
+      document.removeEventListener('visibilitychange', onResume);
+    };
+  }, []);
+
+  // Daily Opening Galla Balance State
+  const [dailyOpeningBalances, setDailyOpeningBalances] = useState<Record<string, number>>({});
+  const [showOpeningCashModal, setShowOpeningCashModal] = useState(false);
+  const [showDrawerBreakdownModal, setShowDrawerBreakdownModal] = useState(false);
+  const [openingCashInput, setOpeningCashInput] = useState<number | ''>('');
+  const [isSavingOpeningCash, setIsSavingOpeningCash] = useState(false);
+
+  const resolvedBranchId = activeBranchId || currentBranch?.id || user?.branchId || 'main';
+
+  useEffect(() => {
+    let qOpening: any = collection(db, 'dailyOpeningCash');
+    if (resolvedBranchId) {
+      qOpening = query(qOpening, where('branchId', '==', resolvedBranchId));
+    }
+    const unsubOpening = safeCollectionSnapshot(qOpening, (snap) => {
+      const map: Record<string, number> = {};
+      snap.docs.forEach(d => {
+        const data = d.data() as any;
+        if (data.date && data.openingBalance !== undefined) {
+          map[data.date] = Number(data.openingBalance) || 0;
+        }
+      });
+      setDailyOpeningBalances(map);
+    });
+    return () => unsubOpening();
+  }, [resolvedBranchId]);
+
+  const handleSaveDailyOpeningBalance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsSavingOpeningCash(true);
+    try {
+      const val = Number(openingCashInput) || 0;
+      const bId = resolvedBranchId || 'main';
+      const qExist = query(collection(db, 'dailyOpeningCash'), where('branchId', '==', bId), where('date', '==', selectedDailyDateStr));
+      const snap = await safeGetDocs(qExist);
+      if (snap.docs.length > 0) {
+        await updateDoc(doc(db, 'dailyOpeningCash', snap.docs[0].id), {
+          openingBalance: val,
+          updatedAt: Date.now(),
+          updatedBy: user?.name || 'Admin'
+        });
+      } else {
+        await addDoc(collection(db, 'dailyOpeningCash'), {
+          branchId: bId,
+          date: selectedDailyDateStr,
+          openingBalance: val,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          updatedBy: user?.name || 'Admin'
+        });
+      }
+      toast.success('Opening Galla Balance Saved! Auto carry-forward active for next days.');
+      setShowOpeningCashModal(false);
+    } catch (err: any) {
+      console.error('Error saving opening balance:', err);
+      toast.error('Failed to save opening balance: ' + (err?.message || 'Unknown error'));
+    } finally {
+      setIsSavingOpeningCash(false);
+    }
+  };
+
+  const handleRevertOpeningToAuto = async () => {
+    setIsSavingOpeningCash(true);
+    try {
+      const bId = resolvedBranchId || 'main';
+      const qExist = query(collection(db, 'dailyOpeningCash'), where('branchId', '==', bId), where('date', '==', selectedDailyDateStr));
+      const snap = await safeGetDocs(qExist);
+      for (const dDoc of snap.docs) {
+        await deleteDoc(doc(db, 'dailyOpeningCash', dDoc.id));
+      }
+      toast.success('Reverted to Auto Carry-Forward from previous day Actual Galla!');
+      setShowOpeningCashModal(false);
+    } catch (err: any) {
+      console.error('Error reverting opening balance:', err);
+      toast.error('Failed to revert: ' + (err?.message || 'Unknown error'));
+    } finally {
+      setIsSavingOpeningCash(false);
+    }
+  };
 
   useEffect(() => {
     setLoading(true);
@@ -63,11 +176,13 @@ export function Dashboard() {
     let qVendors: any = collection(db, 'vendors');
     let qCustomers: any = collection(db, 'customers');
     let qLedger: any = collection(db, 'ledger');
+    let qOwnerTx: any = collection(db, 'ownerTransactions');
         
     if (activeBranchId) {
       qSales = query(qSales, where('branchId', '==', activeBranchId));
       qInv = query(qInv, where('branchId', '==', activeBranchId));
       qLedger = query(qLedger, where('branchId', '==', activeBranchId));
+      qOwnerTx = query(qOwnerTx, where('branchId', '==', activeBranchId));
     }
     
     const tenantId = user?.tenantId || user?.uid;
@@ -128,6 +243,10 @@ export function Dashboard() {
       checkAllLoaded();
     });
 
+    const unsubOwnerTx = safeCollectionSnapshot(qOwnerTx, (snap) => {
+      setOwnerTransactions(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) })));
+    });
+
     let qPurchases: any = collection(db, 'purchases');
     if (tenantId) {
       qPurchases = query(qPurchases, where('tenantId', '==', tenantId));
@@ -178,6 +297,7 @@ export function Dashboard() {
       unsubVendors();
       unsubCustomers();
       unsubLedger();
+      unsubOwnerTx();
       unsubPurchases();
     };
   }, [user, activeBranchId]);
@@ -261,6 +381,36 @@ export function Dashboard() {
   let totalBills = 0;
   let totalSuits = 0;
   let lastTotalBillDate = '';
+
+  let dailyLoss = 0;
+  let dailyLossBills = 0;
+  let dailyLossSuits = 0;
+
+  let monthlyLoss = 0;
+  let monthlyLossBills = 0;
+  let monthlyLossSuits = 0;
+
+  let totalLoss = 0;
+  let totalLossBills = 0;
+  let totalLossSuits = 0;
+
+  const lossSalesList: Array<{
+    sale: any;
+    saleCost: number;
+    saleSubtotal: number;
+    discount: number;
+    netRevenue: number;
+    lossAmount: number;
+    totalSuitsInBill: number;
+    lossItems: Array<{
+      id: string;
+      name: string;
+      qty: number;
+      price: number;
+      cost: number;
+      itemLoss: number;
+    }>;
+  }> = [];
 
   const sortedSales = [...sales].sort((a, b) => {
     const da = getSaleTime(a);
@@ -376,18 +526,79 @@ export function Dashboard() {
     const netSuits = isReturn ? -Math.abs(suitsInSale || suitsInReturn) : (suitsInSale - suitsInReturn);
 
     let profit = 0;
-    if (!isReturn) {
-      const saleSubtotal = (sale.items || []).reduce((acc: number, item: any) => acc + ((Number(item.price) || 0) * (Number(item.qty) || 0)), 0);
-      const cost = (sale.items || []).reduce((acc: number, item: any) => {
+    let saleCost = 0;
+    let saleSubtotal = 0;
+    const discount = Number(sale.discount) || 0;
+    const lossItems: Array<{ id: string; name: string; qty: number; price: number; cost: number; itemLoss: number }> = [];
+
+    if (!isReturn && sale.items && sale.items.length > 0) {
+      sale.items.forEach((item: any) => {
+        const itemPrice = Number(item.price) || 0;
+        const itemQty = Number(item.qty) || 0;
         let unitCost = item.cost;
-        if (unitCost === undefined || unitCost === 0 || unitCost === null) {
+        if (unitCost === undefined || unitCost === 0 || unitCost === null || isNaN(Number(unitCost))) {
           const invItem = inventory.find(inv => inv.id === item.id);
           unitCost = Number(invItem?.cost || 0);
+        } else {
+          unitCost = Number(unitCost);
         }
-        return acc + (unitCost * (item.qty || 0));
-      }, 0);
-      const discount = Number(sale.discount) || 0;
-      profit = Math.max(0, saleSubtotal - cost - discount);
+        const totalItemCost = unitCost * itemQty;
+        const totalItemPrice = itemPrice * itemQty;
+        
+        saleSubtotal += totalItemPrice;
+        saleCost += totalItemCost;
+
+        if (itemPrice < unitCost) {
+          lossItems.push({
+            id: item.id || item.name,
+            name: item.name,
+            qty: itemQty,
+            price: itemPrice,
+            cost: unitCost,
+            itemLoss: (unitCost - itemPrice) * itemQty
+          });
+        }
+      });
+
+      profit = Math.max(0, saleSubtotal - saleCost - discount);
+
+      const netRevenue = Math.max(0, saleSubtotal - discount);
+      const margin = netRevenue - saleCost;
+      const isBillLoss = margin < 0;
+      const billLossAmount = isBillLoss ? Math.abs(margin) : 0;
+      const itemsLossTotal = lossItems.reduce((acc, i) => acc + i.itemLoss, 0);
+
+      if (isBillLoss || lossItems.length > 0) {
+        const effectiveLossAmt = isBillLoss ? billLossAmount : itemsLossTotal;
+        const effectiveLossSuits = isBillLoss ? suitsInSale : lossItems.reduce((acc, i) => acc + i.qty, 0);
+
+        lossSalesList.push({
+          sale,
+          saleCost,
+          saleSubtotal,
+          discount,
+          netRevenue,
+          lossAmount: effectiveLossAmt,
+          totalSuitsInBill: suitsInSale,
+          lossItems
+        });
+
+        totalLoss += effectiveLossAmt;
+        totalLossBills += 1;
+        totalLossSuits += effectiveLossSuits;
+
+        if (isSaleInMonth(saleDate, selectedMonthStr)) {
+          monthlyLoss += effectiveLossAmt;
+          monthlyLossBills += 1;
+          monthlyLossSuits += effectiveLossSuits;
+        }
+
+        if (isSaleOnDate(saleDate, selectedDailyDateStr)) {
+          dailyLoss += effectiveLossAmt;
+          dailyLossBills += 1;
+          dailyLossSuits += effectiveLossSuits;
+        }
+      }
     }
 
     totalSales += amount;
@@ -474,6 +685,10 @@ export function Dashboard() {
 
   const [activeModal, setActiveModal] = useState<string | null>(null);
   const [modalSaleTab, setModalSaleTab] = useState<'all' | 'instore' | 'online'>('all');
+  const [payableModalTab, setPayableModalTab] = useState<'vendors' | 'customers' | 'all'>('vendors');
+  const [receivableModalTab, setReceivableModalTab] = useState<'customers' | 'vendors' | 'all'>('customers');
+  const [lossModalFilter, setLossModalFilter] = useState<'daily' | 'monthly' | 'all'>('daily');
+  const [lossSearchQuery, setLossSearchQuery] = useState('');
   const [isEditingOffsets, setIsEditingOffsets] = useState(false);
 
   const formatMonthName = (monthStr: string) => {
@@ -540,9 +755,10 @@ export function Dashboard() {
   const [profitPromptError, setProfitPromptError] = useState('');
   const [pendingBoxId, setPendingBoxId] = useState<string | null>(null);
 
-  const handleUnlockProfitBox = (e: React.FormEvent) => {
+  const handleUnlockProfitBox = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (profitPasswordInput === 'superadmin@@') {
+    const result = await verifyFeaturePin('profit_loss', profitPasswordInput);
+    if (result.verified) {
       sessionStorage.setItem('profit_loss_unlocked', 'true');
       setShowProfitPrompt(false);
       setProfitPasswordInput('');
@@ -553,7 +769,7 @@ export function Dashboard() {
         setPendingBoxId(null);
       }
     } else {
-      setProfitPromptError('Incorrect password! Please try again.');
+      setProfitPromptError(result.error || 'Incorrect password! Please try again.');
     }
   };
 
@@ -770,377 +986,770 @@ export function Dashboard() {
     if (isSaleOnDate(pDate)) dailyPurchasesValue += amount;
   });
 
+  // Dynamic Opening Galla (starts auto carry-forward only after first manual entry exists)
+  const openingGallaInfo = React.useMemo(() => {
+    return resolveOpeningGallaForDate({
+      targetDateStr: selectedDailyDateStr,
+      dailyOpeningBalances,
+      sales,
+      ledgerEntries,
+      ownerTransactions,
+      branchId: resolvedBranchId,
+      fallbackBranchId: branches[0]?.id || 'main',
+    });
+  }, [selectedDailyDateStr, dailyOpeningBalances, sales, ledgerEntries, ownerTransactions, resolvedBranchId, branches]);
+
+  const todayOpeningBalance = openingGallaInfo.openingGalla;
+
+  // Actual Galla / Drawer Cash Calculation (DAILY DRAWER CASH - strictly for selected daily date)
+  const drawerSummary = React.useMemo(() => {
+    return calculateCashDrawer({
+      sales,
+      ledgerEntries,
+      ownerTransactions,
+      openingGalla: todayOpeningBalance,
+      openingGallaDescription: openingGallaInfo.isAuto && openingGallaInfo.previousDateStr
+        ? `Auto Carry-Forward from ${openingGallaInfo.previousDateStr} Actual Galla`
+        : 'Manual Opening Galla Balance',
+      branchId: resolvedBranchId,
+      fallbackBranchId: branches[0]?.id || 'main',
+      isWithinDate: (ts) => isSaleOnDate(ts, selectedDailyDateStr),
+    });
+  }, [sales, ledgerEntries, ownerTransactions, todayOpeningBalance, openingGallaInfo, resolvedBranchId, branches, selectedDailyDateStr]);
+
+  const netDrawerCash = drawerSummary.netDrawerCash;
+
   return (
-    <div className="max-w-7xl mx-auto space-y-6">
+    <div className="max-w-[1600px] mx-auto space-y-5">
       {/* Main on-screen Dashboard UI (hidden in print when monthly sale modal is printing) */}
-      <div className={activeModal === 'monthly-sale' ? "space-y-6 print:hidden" : "space-y-6"}>
+      <div className={activeModal === 'monthly-sale' ? "space-y-5 print:hidden" : "space-y-5"}>
         {error && (
-        <div className="bg-rose-100 text-rose-800 p-4 rounded-xl border border-rose-300 shadow-sm flex flex-col gap-1">
-          <p className="font-bold flex items-center gap-2">
-            <X className="w-5 h-5 text-rose-600" /> Database Connection Error:
+        <div className="bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 p-4 rounded-xl border border-rose-200 dark:border-rose-900/60 shadow-xs flex flex-col gap-1">
+          <p className="font-bold flex items-center gap-2 text-sm">
+            <X className="w-4 h-4 text-rose-600" /> Database Connection Error
           </p>
-          <p className="text-sm font-mono whitespace-pre-wrap">{error}</p>
+          <p className="text-xs font-mono whitespace-pre-wrap">{error}</p>
           {error.includes('session issue') && (
-            <div className="mt-1 border-t border-rose-200 pt-2">
-               <button 
-                onClick={() => window.open(window.location.href, '_blank')}
-                className="bg-rose-600 text-white px-3 py-1 rounded text-[10px] font-bold hover:bg-rose-700"
+            <div className="mt-1 border-t border-rose-200 dark:border-rose-800 pt-2">
+               <a
+                href={window.location.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-block bg-rose-600 text-white px-3 py-1 rounded-md text-xs font-semibold hover:bg-rose-700"
               >
                 Open in New Tab to Fix Auth
-              </button>
+              </a>
             </div>
           )}
         </div>
       )}
 
       {loading && !error && (
-        <div className="bg-sky-50 text-sky-700 p-4 rounded-xl border border-sky-100 shadow-sm flex items-center gap-3 animate-pulse">
-          <div className="w-2.5 h-2.5 rounded-full bg-sky-500 animate-ping" />
-          <span className="text-sm font-medium">Fetching real-time business statistics from Neon Postgres...</span>
+        <div className="bg-white dark:bg-[#111827] text-slate-600 dark:text-slate-300 px-4 py-3 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center gap-3 text-xs font-medium">
+          <div className="w-4 h-4 rounded-full border-2 border-blue-600 border-t-transparent animate-spin shrink-0" />
+          <span>Loading business metrics...</span>
         </div>
       )}
-      
-        <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 bg-white dark:bg-slate-900 p-4 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700">
-          <div>
-            <h1 className="text-xl font-bold text-slate-800 dark:text-slate-100">Overview Dashboard</h1>
-            <p className="text-sm text-slate-500 dark:text-slate-400">Real-time business statistics</p>
+
+      {/* Top Right-to-Left Low Stock Alert Ticker */}
+      {user?.role !== 'limited_access' && user?.role !== 'cashier' && lowStockItems.length > 0 && (
+        <div className="marquee-container bg-rose-50/90 dark:bg-rose-950/35 border border-rose-200/90 dark:border-rose-900/70 rounded-xl overflow-hidden flex items-center shadow-[0_1px_2px_rgba(225,29,72,0.05)]">
+          {/* Fixed Left Alert Label */}
+          <div className="flex items-center gap-2 px-3.5 py-2.5 bg-rose-600 dark:bg-rose-700 text-white text-xs font-semibold whitespace-nowrap shrink-0 z-10">
+            <Package className="w-3.5 h-3.5 shrink-0" />
+            <span>Low Stock Alert</span>
+            <span className="font-mono text-[11px] bg-white/20 px-1.5 py-0.5 rounded tabular-nums">
+              {lowStockItems.length}
+            </span>
           </div>
-          <div className="flex flex-wrap items-center gap-3 w-full lg:w-auto">
-            {/* Daily Date Selector */}
-            <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-slate-800/70 p-1 rounded-lg border border-slate-200 dark:border-slate-700">
-              <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 pl-2 flex items-center gap-1">
-                <Calendar className="w-3.5 h-3.5 text-sky-500" />
-                <span>Date:</span>
-              </label>
-              <input
-                type="date"
-                value={selectedDailyDateStr}
-                onChange={(e) => setSelectedDailyDateStr(e.target.value)}
-                className="rounded-md border border-slate-300 dark:border-slate-600 px-2.5 py-1.5 bg-white dark:bg-slate-800 text-sm font-medium text-slate-800 dark:text-slate-100 focus:ring-1 focus:ring-sky-500 dark:focus:ring-sky-400 outline-none cursor-pointer"
-              />
-              {selectedDailyDateStr !== todayDateStr && (
-                <button
-                  type="button"
-                  onClick={() => setSelectedDailyDateStr(todayDateStr)}
-                  className="text-xs bg-sky-100 hover:bg-sky-200 text-sky-700 dark:bg-sky-950 dark:text-sky-300 font-bold px-2 py-1.5 rounded transition-colors"
-                  title="Reset to Today"
-                >
-                  Today
-                </button>
-              )}
-            </div>
 
-            {/* Month Selector */}
-            <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-slate-800/70 p-1 rounded-lg border border-slate-200 dark:border-slate-700">
-              <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 pl-2">Month:</label>
-              <input
-                type="month"
-                value={selectedMonthStr}
-                onChange={(e) => setSelectedMonthStr(e.target.value)}
-                className="rounded-md border border-slate-300 dark:border-slate-600 px-2.5 py-1.5 bg-white dark:bg-slate-800 text-sm font-medium text-slate-800 dark:text-slate-100 focus:ring-1 focus:ring-sky-500 dark:focus:ring-sky-400 outline-none cursor-pointer"
-              />
+          {/* Continuous Right-to-Left Sliding Ticker Track */}
+          <div className="flex-1 overflow-hidden relative py-2">
+            <div
+              className="animate-marquee-rtl items-center"
+              style={{ animationDuration: `${Math.max(18, lowStockItems.length * 4)}s` }}
+            >
+              {[0, 1].map((dupIndex) => (
+                <div key={dupIndex} className="flex items-center shrink-0" aria-hidden={dupIndex === 1}>
+                  {lowStockItems.map((item, idx) => (
+                    <Link
+                      key={`${dupIndex}-${item.id || idx}`}
+                      to="/inventory"
+                      className="inline-flex items-center gap-2 px-4 text-xs text-rose-900 dark:text-rose-200 hover:text-rose-600 dark:hover:text-white transition-colors whitespace-nowrap"
+                    >
+                      <span className="font-semibold">{item.name}</span>
+                      <span className="font-mono font-bold text-rose-600 dark:text-rose-400 tabular-nums">
+                        (Stock: {item.stock ?? 0})
+                      </span>
+                      <span className="text-rose-300 dark:text-rose-700 pl-2" aria-hidden="true">&bull;</span>
+                    </Link>
+                  ))}
+                </div>
+              ))}
             </div>
+          </div>
 
-            {/* Default Logged-In Branch Display */}
-            {currentBranch && (
-              <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-slate-800/70 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200">
-                <span className="text-[11px] text-slate-400 font-bold uppercase">Branch:</span>
-                <span className="text-sky-600 dark:text-sky-400 font-bold">{currentBranch.name}</span>
+          {/* Fixed Right Action Link */}
+          <Link
+            to="/inventory"
+            className="px-3.5 py-2.5 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:text-rose-900 dark:hover:text-white hover:bg-rose-100/70 dark:hover:bg-rose-900/40 border-l border-rose-200/80 dark:border-rose-900/70 whitespace-nowrap shrink-0 transition-colors z-10"
+          >
+            Review Inventory &rarr;
+          </Link>
+        </div>
+      )}
+
+        {/* Executive Overview Toolbar */}
+        <div className="bg-white dark:bg-[#111827] border border-slate-200/90 dark:border-slate-800 rounded-xl p-4 sm:p-5 shadow-[0_1px_3px_rgba(15,23,42,0.03)] flex flex-col xl:flex-row justify-between items-start xl:items-center gap-4">
+          <div className="flex items-center gap-3.5">
+            <div className="w-10 h-10 rounded-xl bg-blue-600/10 dark:bg-blue-500/15 border border-blue-600/20 dark:border-blue-400/20 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+              <BarChart3 className="w-5 h-5" />
+            </div>
+            <div>
+              <h1 className="text-lg sm:text-xl font-display font-bold text-slate-900 dark:text-slate-50 tracking-tight">
+                Overview Dashboard
+              </h1>
+              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                <span className="font-semibold text-slate-700 dark:text-slate-300">{currentBranch?.name || 'Main Branch'}</span>
+                <span aria-hidden="true">&middot;</span>
+                <span>Real-time revenue, inventory, and cash drawer summary</span>
               </div>
-            )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 w-full xl:w-auto xl:justify-end">
+            {/* Opening Galla Control */}
+            <button
+              type="button"
+              onClick={() => {
+                setOpeningCashInput(todayOpeningBalance !== 0 ? todayOpeningBalance : (openingGallaInfo.isManual ? 0 : ''));
+                setShowOpeningCashModal(true);
+              }}
+              className="flex items-center gap-2.5 bg-amber-50/80 hover:bg-amber-100/70 dark:bg-amber-950/35 dark:hover:bg-amber-950/55 text-amber-950 dark:text-amber-100 px-3.5 py-2 rounded-lg text-xs border border-amber-200/90 dark:border-amber-800/70 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              title="Click to set or edit daily opening cash balance (روزانہ کا ابتدائی گلہ)"
+            >
+              <Coins className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span className="font-medium text-slate-600 dark:text-slate-300">Opening Galla</span>
+              <span className="font-mono text-sm font-bold text-slate-900 dark:text-white tabular-nums">
+                PKR {todayOpeningBalance.toLocaleString()}
+              </span>
+              {openingGallaInfo.isAuto && (
+                <span className="text-[10px] font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-400">
+                  Auto
+                </span>
+              )}
+              {openingGallaInfo.isManual && (
+                <span className="text-[10px] font-semibold uppercase tracking-wide text-amber-700 dark:text-amber-400">
+                  Manual
+                </span>
+              )}
+              <Edit2 className="w-3.5 h-3.5 text-amber-600/80 dark:text-amber-400/80 shrink-0" />
+            </button>
+
+            {/* Actual Galla / Drawer Cash */}
+            <button
+              type="button"
+              onClick={() => setShowDrawerBreakdownModal(true)}
+              className="flex items-center gap-2.5 bg-emerald-600 hover:bg-emerald-700 dark:bg-emerald-600 dark:hover:bg-emerald-500 text-white px-3.5 py-2 rounded-lg text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0 shadow-xs"
+              title="Actual Galla / Cash in Drawer (اصل دراز کیش) - Click to view full breakdown"
+            >
+              <Banknote className="w-4 h-4 text-emerald-100 shrink-0" />
+              <span className="font-medium text-emerald-50">Actual Galla</span>
+              <span className="font-mono text-sm font-bold tabular-nums">
+                PKR {netDrawerCash.toLocaleString()}
+              </span>
+            </button>
+
+            {/* Date & Month Filter Capsule */}
+            <div className="flex flex-wrap items-center gap-2 bg-slate-50 dark:bg-[#0B1120] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800 shrink-0">
+              <div className="flex items-center gap-1.5 pr-2 border-r border-slate-200 dark:border-slate-800">
+                <label className="text-xs font-medium text-slate-500 dark:text-slate-400 flex items-center gap-1 whitespace-nowrap">
+                  <Calendar className="w-3.5 h-3.5 text-slate-400" />
+                  <span>Date</span>
+                </label>
+                <input
+                  type="date"
+                  value={selectedDailyDateStr}
+                  onChange={(e) => setSelectedDailyDateStr(e.target.value)}
+                  className="rounded-md border-0 px-1 py-0.5 bg-transparent text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none cursor-pointer"
+                />
+                {selectedDailyDateStr !== todayDateStr && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDailyDateStr(todayDateStr)}
+                    className="text-[11px] text-blue-600 hover:text-blue-700 dark:text-blue-400 font-semibold px-1 rounded transition-colors cursor-pointer"
+                    title="Reset to Today"
+                  >
+                    Today
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <label className="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">Month</label>
+                <input
+                  type="month"
+                  value={selectedMonthStr}
+                  onChange={(e) => setSelectedMonthStr(e.target.value)}
+                  className="rounded-md border-0 px-1 py-0.5 bg-transparent text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none cursor-pointer"
+                />
+              </div>
+            </div>
 
             {user?.role === 'super_admin' && enableDashboardEdit && (
               <button
+                type="button"
                 onClick={handleEditClick}
-                className="flex items-center gap-2 px-3.5 py-2 bg-slate-800 dark:bg-slate-100 text-white dark:text-slate-900 rounded-lg text-sm font-medium shadow-sm hover:bg-slate-900 dark:hover:bg-slate-200 transition-colors shrink-0"
+                className="flex items-center gap-1.5 px-3 py-2 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 rounded-lg text-xs font-semibold hover:bg-slate-800 dark:hover:bg-slate-200 transition-colors shrink-0 cursor-pointer"
               >
-                <Settings className="w-4 h-4" />
-                Edit
+                <Settings className="w-3.5 h-3.5" />
+                <span>Edit</span>
               </button>
             )}
           </div>
         </div>
 
-      {user?.role !== 'limited_access' && user?.role !== 'cashier' && lowStockItems.length > 0 && (
-        <div className="bg-rose-50 text-rose-600 rounded-lg p-6 mb-6 border border-rose-100">
-          <p className="font-bold mb-3">{lowStockItems.length} items are at or below minimum stock levels:</p>
-          <div className="flex flex-wrap gap-2">
-            {lowStockItems.slice(0, 10).map(item => (
-              <span key={item.id} className="text-xs bg-white dark:bg-slate-900 text-rose-700 px-2.5 py-1 rounded border border-rose-200 font-semibold shadow-sm">
-                {item.name} ({item.stock} left)
+      {/* Executive KPI Grid — Strictly 4 Boxes Per Line on Desktop (lg:grid-cols-4) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        {/* 1. Daily Sale */}
+        <div
+          onClick={() => handleBoxClick("daily-sale")}
+          className="kpi-card p-4 xl:p-5 flex flex-col justify-between min-h-[148px] cursor-pointer relative overflow-hidden group"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300">Daily Sale</h3>
+              <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500 font-mono tabular-nums block mt-0.5">
+                {formatDate(parse(selectedDailyDateStr, 'yyyy-MM-dd', new Date()).getTime())}
+                {selectedDailyDateStr === todayDateStr ? ' · Today' : ''}
               </span>
-            ))}
-            {lowStockItems.length > 10 && (
-              <span className="text-xs bg-rose-100 text-rose-800 px-2.5 py-1 rounded border border-rose-200 font-bold shadow-sm">
-                +{lowStockItems.length - 10} more items
-              </span>
-            )}
+            </div>
+            <div className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-500/10 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+              <TrendingUp className="w-4 h-4" />
+            </div>
           </div>
-        </div>
-      )}
-
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-6">
-                                        {/* Daily Sale */}
-        <div onClick={() => handleBoxClick("daily-sale")} className={`card p-4 sm:p-6 bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-100 dark:border-slate-800/50 relative overflow-hidden flex flex-col justify-between min-h-[140px] sm:h-[160px] gap-2 sm:gap-0 cursor-pointer hover:shadow-md transition-shadow ring-2 ring-transparent hover:ring-sky-200`}>
-          <div>
-            <h3 className="text-xs sm:text-sm font-semibold tracking-wide text-slate-500 dark:text-slate-400 uppercase">Daily Sale</h3>
-          </div>
-          <div className="mt-4 flex flex-col justify-end flex-grow">
-            <div className="text-lg sm:text-3xl font-extrabold text-slate-800 dark:text-slate-100">PKR {formatCurrency(dailySales)}</div>
-            <span className="block text-[9px] sm:text-[10px] font-bold text-slate-400 mb-1 mt-1 tracking-wider uppercase">
-              {formatDate(parse(selectedDailyDateStr, 'yyyy-MM-dd', new Date()).getTime())}
-              {selectedDailyDateStr === todayDateStr ? ' (TODAY)' : ''}
-            </span>
-            <div className="mt-1 flex flex-wrap gap-1 sm:gap-2">
-              <div className="text-[10px] sm:text-xs font-bold text-indigo-700 bg-indigo-50 dark:bg-indigo-950/60 dark:text-indigo-300 inline-block px-2 sm:px-2.5 py-0.5 rounded-full w-fit">{dailySuits} Suits ({dailyBills} Bills)</div>
-              <div className="text-[10px] sm:text-xs font-medium text-emerald-600 bg-emerald-50 inline-block px-2 sm:px-3 py-1 rounded-full w-fit">In-Store: PKR {formatCurrency(dailyInStoreSales)}</div>
-              <div className="text-[10px] sm:text-xs font-medium text-sky-600 bg-sky-50 inline-block px-2 sm:px-3 py-1 rounded-full w-fit">Online: PKR {formatCurrency(dailyOnlineSales)}</div>
+          <div className="mt-3">
+            <div className="text-xl xl:text-[22px] font-bold font-mono tabular-nums text-slate-900 dark:text-slate-50 tracking-tight truncate">
+              PKR {formatCurrency(dailySales)}
+            </div>
+            <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="font-semibold text-slate-700 dark:text-slate-200 tabular-nums">{dailySuits} Suits ({dailyBills} Bills)</span>
+              <span aria-hidden="true">&middot;</span>
+              <span className="text-emerald-600 dark:text-emerald-400 tabular-nums">Store {formatCurrency(dailyInStoreSales)}</span>
+              <span aria-hidden="true">&middot;</span>
+              <span className="text-blue-600 dark:text-blue-400 tabular-nums">Online {formatCurrency(dailyOnlineSales)}</span>
             </div>
           </div>
         </div>
-        {/* Daily Profit */}
+
+        {/* 2. Daily Profit */}
         {user?.role !== 'limited_access' && user?.role !== 'sales_stock_only' && user?.role !== 'new_limited_access' && user?.role !== 'cashier' && (
-        <div onClick={() => handleBoxClick("daily-profit")} className={`card p-4 sm:p-6 bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-100 dark:border-slate-800/50 relative overflow-hidden flex flex-col justify-between min-h-[140px] sm:h-[160px] gap-2 sm:gap-0 cursor-pointer hover:shadow-md transition-shadow ring-2 ring-transparent hover:ring-sky-200`}>
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs sm:text-sm font-semibold tracking-wide text-slate-500 dark:text-slate-400 uppercase">Daily Profit</h3>
-            <Lock className="w-3.5 h-3.5 text-amber-500/80" />
+        <div
+          onClick={() => handleBoxClick("daily-profit")}
+          className="kpi-card p-4 xl:p-5 flex flex-col justify-between min-h-[148px] cursor-pointer relative overflow-hidden group"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                <span>Daily Profit</span>
+                <Lock className="w-3 h-3 text-amber-500 shrink-0" />
+              </h3>
+              <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500 block mt-0.5">
+                Net Margin
+              </span>
+            </div>
+            <div className="w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+              <Wallet className="w-4 h-4" />
+            </div>
           </div>
-          <div className="mt-4 flex flex-col justify-end flex-grow">
-            <div className="text-lg sm:text-3xl font-extrabold text-slate-800 dark:text-slate-100">PKR {formatCurrency(dailyProfit)}</div>
-            <span className="block text-[9px] sm:text-[10px] font-bold text-slate-400 mb-1 mt-1 tracking-wider uppercase">
-              {formatDate(parse(selectedDailyDateStr, 'yyyy-MM-dd', new Date()).getTime())}
-              {selectedDailyDateStr === todayDateStr ? ' (TODAY)' : ''}
-            </span>
-            <div className="mt-1 flex flex-wrap gap-1 sm:gap-2">
-              <div className="text-[10px] sm:text-xs font-medium text-emerald-600 bg-emerald-50 inline-block px-2 sm:px-3 py-1 rounded-full w-fit">In-Store: PKR {formatCurrency(dailyInStoreProfit)}</div>
-              <div className="text-[10px] sm:text-xs font-medium text-sky-600 bg-sky-50 inline-block px-2 sm:px-3 py-1 rounded-full w-fit">Online: PKR {formatCurrency(dailyOnlineProfit)}</div>
+          <div className="mt-3">
+            <div className="text-xl xl:text-[22px] font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 tracking-tight truncate">
+              PKR {formatCurrency(dailyProfit)}
+            </div>
+            <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="text-emerald-600 dark:text-emerald-400 tabular-nums font-medium">Store {formatCurrency(dailyInStoreProfit)}</span>
+              <span aria-hidden="true">&middot;</span>
+              <span className="text-blue-600 dark:text-blue-400 tabular-nums font-medium">Online {formatCurrency(dailyOnlineProfit)}</span>
             </div>
           </div>
         </div>
         )}
-        {/* Daily Expense */}
+
+        {/* 3. Daily Expense */}
         {user?.role !== 'sales_stock_only' && user?.role !== 'limited_access' && (
-        <div 
-          onClick={() => handleBoxClick("daily-expense")} 
-          className="card p-4 sm:p-6 bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-100 dark:border-slate-800/50 relative overflow-hidden flex flex-col justify-between min-h-[140px] sm:h-[160px] gap-2 sm:gap-0 cursor-pointer hover:shadow-md transition-shadow ring-2 ring-transparent hover:ring-rose-200"
+        <div
+          onClick={() => handleBoxClick("daily-expense")}
+          className="kpi-card p-4 xl:p-5 flex flex-col justify-between min-h-[148px] cursor-pointer relative overflow-hidden group"
         >
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs sm:text-sm font-semibold tracking-wide text-rose-600 dark:text-rose-400 uppercase flex items-center gap-1.5">
-              <TrendingDown className="w-4 h-4 text-rose-500" />
-              <span>Daily Expense</span>
-            </h3>
-            <span className="text-[10px] font-bold text-rose-600 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/60 px-2 py-0.5 rounded-full border border-rose-200 dark:border-rose-800">
-              آج کا خرچہ
-            </span>
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300">Daily Expense</h3>
+              <span className="text-[11px] font-urdu text-slate-400 dark:text-slate-500 block mt-0.5">آج کا خرچہ</span>
+            </div>
+            <div className="w-8 h-8 rounded-lg bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+              <Receipt className="w-4 h-4" />
+            </div>
           </div>
-          <div className="mt-4 flex flex-col justify-end flex-grow">
-            <div className={`text-lg sm:text-3xl font-extrabold ${dailyExpenses > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-800 dark:text-slate-100'}`}>
+          <div className="mt-3">
+            <div className={`text-xl xl:text-[22px] font-bold font-mono tabular-nums tracking-tight truncate ${dailyExpenses > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-slate-50'}`}>
               PKR {formatCurrency(dailyExpenses)}
             </div>
-            <span className="block text-[9px] sm:text-[10px] font-bold text-slate-400 mb-1 mt-1 tracking-wider uppercase">
-              {formatDate(parse(selectedDailyDateStr, 'yyyy-MM-dd', new Date()).getTime())}
-              {selectedDailyDateStr === todayDateStr ? ' (TODAY)' : ''}
-            </span>
-            <div className="mt-1 flex flex-wrap gap-1 sm:gap-2">
-              <div className="text-[10px] sm:text-xs font-bold text-rose-700 bg-rose-50 dark:bg-rose-950/60 dark:text-rose-300 inline-block px-2 sm:px-2.5 py-0.5 rounded-full w-fit">
-                {dailyExpenseEntries.length} Items ({dailyExpenses > 0 ? 'Recorded' : 'Zero'})
-              </div>
-              <div className="text-[10px] sm:text-xs font-medium text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800 inline-block px-2 sm:px-2.5 py-0.5 rounded-full w-fit">
-                Daily Resets to 0
-              </div>
+            <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="font-semibold text-rose-600 dark:text-rose-400 tabular-nums">{dailyExpenseEntries.length} Entries</span>
+              <span aria-hidden="true">&middot;</span>
+              <span>{formatDate(parse(selectedDailyDateStr, 'yyyy-MM-dd', new Date()).getTime())}</span>
             </div>
           </div>
         </div>
         )}
-        {/* Monthly Sale */}
-        {user?.role !== 'sales_stock_only' && user?.role !== 'cashier' && user?.role !== 'limited_access' && (
-        <div onClick={() => handleBoxClick("monthly-sale")} className={`card p-4 sm:p-6 bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-100 dark:border-slate-800/50 relative overflow-hidden flex flex-col justify-between min-h-[140px] sm:h-[160px] gap-2 sm:gap-0 cursor-pointer hover:shadow-md transition-shadow ring-2 ring-transparent hover:ring-sky-200`}>
-          <div>
-            <h3 className="text-xs sm:text-sm font-semibold tracking-wide text-slate-500 dark:text-slate-400 uppercase">Monthly Sale</h3>
-          </div>
-          <div className="mt-4 flex flex-col justify-end flex-grow">
-            <div className="text-lg sm:text-3xl font-extrabold text-slate-800 dark:text-slate-100">PKR {formatCurrency(monthlySales)}</div>
-            {lastMonthlyBillDate && (<span className="block text-[9px] sm:text-[10px] font-bold text-slate-400 mb-1 mt-1 tracking-wider uppercase">{lastMonthlyBillDate}</span>)}
-            <div className="mt-1 flex flex-wrap gap-1 sm:gap-2">
-              <div className="text-[10px] sm:text-xs font-bold text-purple-700 bg-purple-50 dark:bg-purple-950/60 dark:text-purple-300 inline-block px-2 sm:px-2.5 py-0.5 rounded-full w-fit">{monthlySuits} Suits ({monthlyBills} Bills)</div>
-              <div className="text-[10px] sm:text-xs font-medium text-sky-600 bg-sky-50 inline-block px-2 sm:px-3 py-1 rounded-full w-fit">Online: PKR {formatCurrency(monthlyOnlineSales)}</div>
-            </div>
-          </div>
-        </div>
-        )}
-        {/* Monthly Profit */}
-        {user?.role !== 'limited_access' && user?.role !== 'sales_stock_only' && user?.role !== 'new_limited_access' && user?.role !== 'cashier' && (
-        <div onClick={() => handleBoxClick("monthly-profit")} className={`card p-4 sm:p-6 bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-100 dark:border-slate-800/50 relative overflow-hidden flex flex-col justify-between min-h-[140px] sm:h-[160px] gap-2 sm:gap-0 cursor-pointer hover:shadow-md transition-shadow ring-2 ring-transparent hover:ring-sky-200`}>
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs sm:text-sm font-semibold tracking-wide text-slate-500 dark:text-slate-400 uppercase">Monthly Profit</h3>
-            <Lock className="w-3.5 h-3.5 text-amber-500/80" />
-          </div>
-          <div className="mt-4 flex flex-col justify-end flex-grow">
-            <div className="text-lg sm:text-3xl font-extrabold text-slate-800 dark:text-slate-100">PKR {formatCurrency(monthlyProfit)}</div>
-            {lastMonthlyBillDate && (<span className="block text-[9px] sm:text-[10px] font-bold text-slate-400 mb-1 mt-1 tracking-wider uppercase">{lastMonthlyBillDate}</span>)}
-            <div className="mt-1 flex flex-wrap gap-1 sm:gap-2">
-              <div className="text-[10px] sm:text-xs font-medium text-emerald-600 bg-emerald-50 inline-block px-2 sm:px-3 py-1 rounded-full w-fit">Sales: PKR {formatCurrency(monthlySales)}</div>
-              <div className="text-[10px] sm:text-xs font-medium text-sky-600 bg-sky-50 inline-block px-2 sm:px-3 py-1 rounded-full w-fit">Online: PKR {formatCurrency(monthlyOnlineProfit)}</div>
-            </div>
-          </div>
-        </div>
-        )}
-        {/* Monthly Expense */}
-        {user?.role !== 'sales_stock_only' && user?.role !== 'limited_access' && (
-        <div 
-          onClick={() => handleBoxClick("monthly-expense")} 
-          className="card p-4 sm:p-6 bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-100 dark:border-slate-800/50 relative overflow-hidden flex flex-col justify-between min-h-[140px] sm:h-[160px] gap-2 sm:gap-0 cursor-pointer hover:shadow-md transition-shadow ring-2 ring-transparent hover:ring-rose-200"
+
+        {/* 4. Daily Loss Bills */}
+        {user?.role !== 'limited_access' && user?.role !== 'sales_stock_only' && (
+        <div
+          onClick={() => { setLossModalFilter('daily'); handleBoxClick("loss-suites"); }}
+          className="kpi-card p-4 xl:p-5 flex flex-col justify-between min-h-[148px] cursor-pointer relative overflow-hidden group"
         >
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs sm:text-sm font-semibold tracking-wide text-rose-600 dark:text-rose-400 uppercase flex items-center gap-1.5">
-              <Receipt className="w-4 h-4 text-rose-500" />
-              <span>Monthly Expense</span>
-            </h3>
-            <span className="text-[10px] font-bold text-rose-600 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/60 px-2 py-0.5 rounded-full border border-rose-200 dark:border-rose-800">
-              اس ماہ کا خرچہ
-            </span>
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300">Daily Loss Bills</h3>
+              <span className="text-[11px] font-urdu text-rose-600 dark:text-rose-400 block mt-0.5">آج کا نقصان</span>
+            </div>
+            <div className="w-8 h-8 rounded-lg bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+              <TrendingDown className="w-4 h-4" />
+            </div>
           </div>
-          <div className="mt-4 flex flex-col justify-end flex-grow">
-            <div className={`text-lg sm:text-3xl font-extrabold ${monthlyExpenses > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-800 dark:text-slate-100'}`}>
+          <div className="mt-3">
+            <div className={`text-xl xl:text-[22px] font-bold font-mono tabular-nums tracking-tight truncate ${dailyLoss > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-slate-50'}`}>
+              PKR {formatCurrency(dailyLoss)}
+            </div>
+            <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="font-semibold text-rose-600 dark:text-rose-400 tabular-nums">
+                {dailyLossBills} Bills ({dailyLossSuits} Suits)
+              </span>
+              <span aria-hidden="true">&middot;</span>
+              <span className="tabular-nums">Month {formatCurrency(monthlyLoss)}</span>
+            </div>
+          </div>
+        </div>
+        )}
+
+        {/* 5. Monthly Sale */}
+        {user?.role !== 'sales_stock_only' && user?.role !== 'cashier' && user?.role !== 'limited_access' && (
+        <div
+          onClick={() => handleBoxClick("monthly-sale")}
+          className="kpi-card p-4 xl:p-5 flex flex-col justify-between min-h-[148px] cursor-pointer relative overflow-hidden group"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300">Monthly Sale</h3>
+              <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500 block mt-0.5">
+                {formatMonthName(selectedMonthStr)}
+              </span>
+            </div>
+            <div className="w-8 h-8 rounded-lg bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+              <BarChart3 className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="mt-3">
+            <div className="text-xl xl:text-[22px] font-bold font-mono tabular-nums text-slate-900 dark:text-slate-50 tracking-tight truncate">
+              PKR {formatCurrency(monthlySales)}
+            </div>
+            <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="font-semibold text-slate-700 dark:text-slate-200 tabular-nums">{monthlySuits} Suits ({monthlyBills} Bills)</span>
+              <span aria-hidden="true">&middot;</span>
+              <span className="text-blue-600 dark:text-blue-400 tabular-nums">Online {formatCurrency(monthlyOnlineSales)}</span>
+            </div>
+          </div>
+        </div>
+        )}
+
+        {/* 6. Monthly Profit */}
+        {user?.role !== 'limited_access' && user?.role !== 'sales_stock_only' && user?.role !== 'new_limited_access' && user?.role !== 'cashier' && (
+        <div
+          onClick={() => handleBoxClick("monthly-profit")}
+          className="kpi-card p-4 xl:p-5 flex flex-col justify-between min-h-[148px] cursor-pointer relative overflow-hidden group"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                <span>Monthly Profit</span>
+                <Lock className="w-3 h-3 text-amber-500 shrink-0" />
+              </h3>
+              <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500 block mt-0.5">
+                {formatMonthName(selectedMonthStr)}
+              </span>
+            </div>
+            <div className="w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+              <TrendingUp className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="mt-3">
+            <div className="text-xl xl:text-[22px] font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 tracking-tight truncate">
+              PKR {formatCurrency(monthlyProfit)}
+            </div>
+            <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="text-emerald-600 dark:text-emerald-400 tabular-nums font-medium">Sales {formatCurrency(monthlySales)}</span>
+              <span aria-hidden="true">&middot;</span>
+              <span className="text-blue-600 dark:text-blue-400 tabular-nums font-medium">Online {formatCurrency(monthlyOnlineProfit)}</span>
+            </div>
+          </div>
+        </div>
+        )}
+
+        {/* 7. Monthly Expense */}
+        {user?.role !== 'sales_stock_only' && user?.role !== 'limited_access' && (
+        <div
+          onClick={() => handleBoxClick("monthly-expense")}
+          className="kpi-card p-4 xl:p-5 flex flex-col justify-between min-h-[148px] cursor-pointer relative overflow-hidden group"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300">Monthly Expense</h3>
+              <span className="text-[11px] font-urdu text-slate-400 dark:text-slate-500 block mt-0.5">اس ماہ کا خرچہ</span>
+            </div>
+            <div className="w-8 h-8 rounded-lg bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+              <Receipt className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="mt-3">
+            <div className={`text-xl xl:text-[22px] font-bold font-mono tabular-nums tracking-tight truncate ${monthlyExpenses > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-slate-50'}`}>
               PKR {formatCurrency(monthlyExpenses)}
             </div>
-            <span className="block text-[9px] sm:text-[10px] font-bold text-slate-400 mb-1 mt-1 tracking-wider uppercase">
-              {formatMonthName(selectedMonthStr)}
-            </span>
-            <div className="mt-1 flex flex-wrap gap-1 sm:gap-2">
-              <div className="text-[10px] sm:text-xs font-bold text-rose-700 bg-rose-50 dark:bg-rose-950/60 dark:text-rose-300 inline-block px-2 sm:px-2.5 py-0.5 rounded-full w-fit">
-                {monthlyExpenseEntries.length} Items ({formatMonthName(selectedMonthStr)})
-              </div>
-              <div className="text-[10px] sm:text-xs font-medium text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800 inline-block px-2 sm:px-2.5 py-0.5 rounded-full w-fit">
-                {Array.from(new Set(monthlyExpenseEntries.map(e => e.reference || 'General'))).length} Accounts
-              </div>
+            <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="font-semibold text-rose-600 dark:text-rose-400 tabular-nums">{monthlyExpenseEntries.length} Entries</span>
+              <span aria-hidden="true">&middot;</span>
+              <span className="tabular-nums">{Array.from(new Set(monthlyExpenseEntries.map(e => e.reference || 'General'))).length} Accounts</span>
             </div>
           </div>
         </div>
         )}
-        {/* Total Revenue */}
+
+        {/* 8. Monthly Loss Bills */}
+        {user?.role !== 'limited_access' && user?.role !== 'sales_stock_only' && (
+        <div
+          onClick={() => { setLossModalFilter('monthly'); handleBoxClick("loss-suites"); }}
+          className="kpi-card p-4 xl:p-5 flex flex-col justify-between min-h-[148px] cursor-pointer relative overflow-hidden group"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300">Monthly Loss Bills</h3>
+              <span className="text-[11px] font-urdu text-rose-600 dark:text-rose-400 block mt-0.5">اس ماہ کا نقصان</span>
+            </div>
+            <div className="w-8 h-8 rounded-lg bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+              <TrendingDown className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="mt-3">
+            <div className={`text-xl xl:text-[22px] font-bold font-mono tabular-nums tracking-tight truncate ${monthlyLoss > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-slate-50'}`}>
+              PKR {formatCurrency(monthlyLoss)}
+            </div>
+            <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="font-semibold text-rose-600 dark:text-rose-400 tabular-nums">
+                {monthlyLossBills} Bills ({monthlyLossSuits} Suits)
+              </span>
+              <span aria-hidden="true">&middot;</span>
+              <span className="tabular-nums">All {formatCurrency(totalLoss)} ({totalLossBills})</span>
+            </div>
+          </div>
+        </div>
+        )}
+
+        {/* 9. Total Revenue */}
         {((user?.role !== 'limited_access' && user?.role !== 'sales_stock_only' && user?.role !== 'cashier') || user?.role === 'new_limited_access') && (
-        <div onClick={() => handleBoxClick("total-sale")} className={`card p-4 sm:p-6 bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-100 dark:border-slate-800/50 relative overflow-hidden flex flex-col justify-between min-h-[140px] sm:h-[160px] gap-2 sm:gap-0 cursor-pointer hover:shadow-md transition-shadow ring-2 ring-transparent hover:ring-sky-200`}>
-          <div>
-            <h3 className="text-xs sm:text-sm font-semibold tracking-wide text-slate-500 dark:text-slate-400 uppercase">Total Revenue</h3>
+        <div
+          onClick={() => handleBoxClick("total-sale")}
+          className="kpi-card p-4 xl:p-5 flex flex-col justify-between min-h-[148px] cursor-pointer relative overflow-hidden group"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300">Total Revenue</h3>
+              <span className="text-[11px] font-mono text-slate-400 dark:text-slate-500 tabular-nums block mt-0.5">
+                {lastTotalBillDate ? `Updated ${lastTotalBillDate}` : 'Cumulative'}
+              </span>
+            </div>
+            <div className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 flex items-center justify-center shrink-0">
+              <Landmark className="w-4 h-4" />
+            </div>
           </div>
-          <div className="mt-4 flex flex-col justify-end flex-grow">
-            <div className="text-lg sm:text-3xl font-extrabold text-slate-800 dark:text-slate-100">PKR {formatCurrency(totalSales)}</div>
-            {lastTotalBillDate && (<span className="block text-[9px] sm:text-[10px] font-bold text-slate-400 mb-1 mt-1 tracking-wider uppercase">{lastTotalBillDate}</span>)}
-            <div className="mt-1 flex flex-wrap gap-1 sm:gap-2">
-              <div className="text-[10px] sm:text-xs font-bold text-indigo-700 bg-indigo-50 dark:bg-indigo-950/60 dark:text-indigo-300 inline-block px-2 sm:px-2.5 py-0.5 rounded-full w-fit">{totalSuits} Suits ({totalBills} Bills)</div>
-              <div className="text-[10px] sm:text-xs font-medium text-sky-600 bg-sky-50 inline-block px-2 sm:px-3 py-1 rounded-full w-fit">Online: PKR {formatCurrency(totalOnlineSales)}</div>
+          <div className="mt-3">
+            <div className="text-xl xl:text-[22px] font-bold font-mono tabular-nums text-slate-900 dark:text-slate-50 tracking-tight truncate">
+              PKR {formatCurrency(totalSales)}
+            </div>
+            <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="font-semibold text-slate-700 dark:text-slate-200 tabular-nums">{totalSuits} Suits ({totalBills} Bills)</span>
+              <span aria-hidden="true">&middot;</span>
+              <span className="text-blue-600 dark:text-blue-400 tabular-nums">Online {formatCurrency(totalOnlineSales)}</span>
             </div>
           </div>
         </div>
         )}
-        {/* Overall Profit */}
+
+        {/* 10. Overall Profit */}
         {user?.role !== 'limited_access' && user?.role !== 'sales_stock_only' && user?.role !== 'new_limited_access' && user?.role !== 'cashier' && (
-        <div onClick={() => handleBoxClick("total-profit")} className={`card p-4 sm:p-6 bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-100 dark:border-slate-800/50 relative overflow-hidden flex flex-col justify-between min-h-[140px] sm:h-[160px] gap-2 sm:gap-0 cursor-pointer hover:shadow-md transition-shadow ring-2 ring-transparent hover:ring-sky-200`}>
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs sm:text-sm font-semibold tracking-wide text-slate-500 dark:text-slate-400 uppercase">Overall Profit</h3>
-            <Lock className="w-3.5 h-3.5 text-amber-500/80" />
+        <div
+          onClick={() => handleBoxClick("total-profit")}
+          className="kpi-card p-4 xl:p-5 flex flex-col justify-between min-h-[148px] cursor-pointer relative overflow-hidden group"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                <span>Overall Profit</span>
+                <Lock className="w-3 h-3 text-amber-500 shrink-0" />
+              </h3>
+              <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500 block mt-0.5">
+                Cumulative Net
+              </span>
+            </div>
+            <div className="w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+              <Wallet className="w-4 h-4" />
+            </div>
           </div>
-          <div className="mt-4 flex flex-col justify-end flex-grow">
-            <div className="text-lg sm:text-3xl font-extrabold text-slate-800 dark:text-slate-100">PKR {formatCurrency(totalProfit)}</div>
-            {lastTotalBillDate && (<span className="block text-[9px] sm:text-[10px] font-bold text-slate-400 mb-1 mt-1 tracking-wider uppercase">{lastTotalBillDate}</span>)}
-            <div className="mt-1 flex flex-wrap gap-1 sm:gap-2">
-              <div className="text-[10px] sm:text-xs font-medium text-emerald-600 bg-emerald-50 inline-block px-2 sm:px-3 py-1 rounded-full w-fit">Sales: PKR {formatCurrency(totalSales)}</div>
-              <div className="text-[10px] sm:text-xs font-medium text-sky-600 bg-sky-50 inline-block px-2 sm:px-3 py-1 rounded-full w-fit">Online: PKR {formatCurrency(totalOnlineProfit)}</div>
+          <div className="mt-3">
+            <div className="text-xl xl:text-[22px] font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 tracking-tight truncate">
+              PKR {formatCurrency(totalProfit)}
+            </div>
+            <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="text-emerald-600 dark:text-emerald-400 tabular-nums font-medium">Sales {formatCurrency(totalSales)}</span>
+              <span aria-hidden="true">&middot;</span>
+              <span className="text-blue-600 dark:text-blue-400 tabular-nums font-medium">Online {formatCurrency(totalOnlineProfit)}</span>
             </div>
           </div>
         </div>
         )}
 
-        {/* Stock Value */}
+        {/* 11. Stock Value */}
         {((user?.role !== 'limited_access' && user?.role !== 'sales_stock_only' && user?.role !== 'cashier') || user?.role === 'new_limited_access') && (
-        <div onClick={() => handleBoxClick("stock")} className={`card p-4 sm:p-6 bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-100 dark:border-slate-800/50 relative overflow-hidden flex flex-col justify-between min-h-[140px] sm:h-[160px] gap-2 sm:gap-0 cursor-pointer hover:shadow-md transition-shadow ring-2 ring-transparent hover:ring-sky-200`}>
-          <div>
-            <h3 className="text-xs sm:text-sm font-semibold tracking-wide text-slate-500 dark:text-slate-400 uppercase">Stock Value</h3>
+        <div
+          onClick={() => handleBoxClick("stock")}
+          className="kpi-card p-4 xl:p-5 flex flex-col justify-between min-h-[148px] cursor-pointer relative overflow-hidden group"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300">Stock Value</h3>
+              <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500 block mt-0.5">Inventory Cost</span>
+            </div>
+            <div className="w-8 h-8 rounded-lg bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+              <Package className="w-4 h-4" />
+            </div>
           </div>
-          <div className="mt-4 flex flex-col justify-end flex-grow">
-            <div className="text-lg sm:text-3xl font-extrabold text-slate-800 dark:text-slate-100">PKR {formatCurrency(stockValue)}</div>
-            <div className="mt-1 flex flex-wrap gap-1 sm:gap-2">
-              <div className="text-[10px] sm:text-xs font-medium text-purple-600 bg-purple-50 inline-block px-2 sm:px-3 py-1 rounded-full w-fit">Items: {inventory.length}</div>
-              <div className="text-[10px] sm:text-xs font-medium text-rose-600 bg-rose-50 inline-block px-2 sm:px-3 py-1 rounded-full w-fit">Low Stock: {lowStockItems.length}</div>
+          <div className="mt-3">
+            <div className="text-xl xl:text-[22px] font-bold font-mono tabular-nums text-slate-900 dark:text-slate-50 tracking-tight truncate">
+              PKR {formatCurrency(stockValue)}
+            </div>
+            <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="font-semibold text-slate-700 dark:text-slate-200 tabular-nums">{inventory.length} Items</span>
+              <span aria-hidden="true">&middot;</span>
+              <span className="text-rose-600 dark:text-rose-400 tabular-nums font-medium">{lowStockItems.length} Low Stock</span>
             </div>
           </div>
         </div>
         )}
 
-        {/* Total Payable */}
+        {/* 12. Monthly Purchases */}
         {((user?.role !== 'limited_access' && user?.role !== 'sales_stock_only' && user?.role !== 'cashier') || user?.role === 'new_limited_access') && (
-        <div onClick={() => handleBoxClick("vendor-payable")} className={`card p-4 sm:p-6 bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-100 dark:border-slate-800/50 relative overflow-hidden flex flex-col justify-between min-h-[140px] sm:h-[160px] gap-2 sm:gap-0 cursor-pointer hover:shadow-md transition-shadow ring-2 ring-transparent hover:ring-sky-200`}>
-          <div>
-            <h3 className="text-xs sm:text-sm font-semibold tracking-wide text-slate-500 dark:text-slate-400 uppercase">Total Payable</h3>
-          </div>
-          <div className="mt-4 flex flex-col justify-end flex-grow">
-            <div className={`text-lg sm:text-3xl font-extrabold ${(totalVendorPayableOnly + totalCustomerPrepaid) > 0 ? 'text-rose-600' : 'text-slate-800 dark:text-slate-100'}`}>
-              PKR {formatCurrency(totalVendorPayableOnly + totalCustomerPrepaid)}
+        <div
+          onClick={() => navigate('/purchases')}
+          className="kpi-card p-4 xl:p-5 flex flex-col justify-between min-h-[148px] cursor-pointer relative overflow-hidden group"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300">Monthly Purchases</h3>
+              <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500 block mt-0.5">
+                {formatMonthName(selectedMonthStr)}
+              </span>
             </div>
-            <div className="mt-1 flex flex-wrap gap-1 sm:gap-2">
-              <div className="text-[10px] sm:text-xs font-medium text-rose-500 bg-rose-50 inline-block px-2 sm:px-3 py-1 rounded-full w-fit">
-                دینا ہے
-              </div>
-              <div className="text-[10px] sm:text-xs font-medium text-sky-600 bg-sky-50 inline-block px-2 sm:px-3 py-1 rounded-full w-fit">Vendors: {vendorBalances.filter(v => v.balance < 0).length}</div>
-              <div className="text-[10px] sm:text-xs font-medium text-sky-600 bg-sky-50 inline-block px-2 sm:px-3 py-1 rounded-full w-fit">Customers: {customerBalances.filter(c => c.balance > 0).length}</div>
+            <div className="w-8 h-8 rounded-lg bg-sky-50 dark:bg-sky-500/10 text-sky-600 dark:text-sky-400 flex items-center justify-center shrink-0">
+              <ShoppingBag className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="mt-3">
+            <div className="text-xl xl:text-[22px] font-bold font-mono tabular-nums text-slate-900 dark:text-slate-50 tracking-tight truncate">
+              PKR {formatCurrency(monthlyPurchasesValue)}
+            </div>
+            <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="font-medium text-slate-700 dark:text-slate-200 tabular-nums">Daily {formatCurrency(dailyPurchasesValue)}</span>
+              <span aria-hidden="true">&middot;</span>
+              <span className="tabular-nums">All {formatCurrency(totalPurchasesValue)}</span>
             </div>
           </div>
         </div>
         )}
 
-        {/* Total Receivable */}
-        {((user?.role !== 'limited_access' && user?.role !== 'sales_stock_only' && user?.role !== 'cashier') || user?.role === 'new_limited_access') && (
-        <div onClick={() => handleBoxClick("vendor-receivable")} className={`card p-4 sm:p-6 bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-100 dark:border-slate-800/50 relative overflow-hidden flex flex-col justify-between min-h-[140px] sm:h-[160px] gap-2 sm:gap-0 cursor-pointer hover:shadow-md transition-shadow ring-2 ring-transparent hover:ring-sky-200`}>
-          <div>
-            <h3 className="text-xs sm:text-sm font-semibold tracking-wide text-slate-500 dark:text-slate-400 uppercase">Total Receivable</h3>
-          </div>
-          <div className="mt-4 flex flex-col justify-end flex-grow">
-            <div className={`text-lg sm:text-3xl font-extrabold ${(totalVendorReceivableOnly + totalCustomerReceivable) > 0 ? 'text-emerald-600' : 'text-slate-800 dark:text-slate-100'}`}>
-              PKR {formatCurrency(totalVendorReceivableOnly + totalCustomerReceivable)}
+        {/* 13. Actual Galla / Cash Drawer */}
+        <div
+          onClick={() => setShowDrawerBreakdownModal(true)}
+          className="kpi-card p-4 xl:p-5 flex flex-col justify-between min-h-[148px] cursor-pointer relative overflow-hidden group"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300">Actual Galla</h3>
+              <span className="text-[11px] font-urdu text-emerald-600 dark:text-emerald-400 block mt-0.5">آج کا دراز کیش</span>
             </div>
-            <div className="mt-1 flex flex-wrap gap-1 sm:gap-2">
-              <div className="text-[10px] sm:text-xs font-medium text-emerald-600 bg-emerald-50 inline-block px-2 sm:px-3 py-1 rounded-full w-fit">
-                Total Receivable (لینا ہے)
-              </div>
-              <div className="text-[10px] sm:text-xs font-medium text-sky-600 bg-sky-50 inline-block px-2 sm:px-3 py-1 rounded-full w-fit">Vendors: {vendorBalances.filter(v => v.balance > 0).length}</div>
-              <div className="text-[10px] sm:text-xs font-medium text-sky-600 bg-sky-50 inline-block px-2 sm:px-3 py-1 rounded-full w-fit">Customers: {customerBalances.filter(c => c.balance < 0).length}</div>
+            <div className="w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+              <Banknote className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="mt-3">
+            <div className="text-xl xl:text-[22px] font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 tracking-tight truncate">
+              PKR {netDrawerCash.toLocaleString()}
+            </div>
+            <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="text-amber-600 dark:text-amber-400 font-medium tabular-nums">Open {formatCurrency(todayOpeningBalance)}</span>
+              <span aria-hidden="true">&middot;</span>
+              <span className="tabular-nums">Cash {formatCurrency(drawerSummary.inStoreCashSales)}</span>
+            </div>
+          </div>
+        </div>
+
+        {/* 14. Vendor Payable */}
+        {((user?.role !== 'limited_access' && user?.role !== 'sales_stock_only' && user?.role !== 'cashier') || user?.role === 'new_limited_access') && (
+        <div
+          onClick={() => { setPayableModalTab('vendors'); handleBoxClick("vendor-payable"); }}
+          className="kpi-card p-4 xl:p-5 flex flex-col justify-between min-h-[148px] cursor-pointer relative overflow-hidden group"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300">Vendor Payable</h3>
+              <span className="text-[11px] font-urdu text-rose-600 dark:text-rose-400 block mt-0.5">دینا ہے</span>
+            </div>
+            <div className="w-8 h-8 rounded-lg bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+              <ArrowUpRight className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="mt-3">
+            <div className={`text-xl xl:text-[22px] font-bold font-mono tabular-nums tracking-tight truncate ${totalVendorPayableOnly > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-slate-50'}`}>
+              PKR {formatCurrency(totalVendorPayableOnly)}
+            </div>
+            <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
+                {vendorBalances.filter(v => v.balance < 0).length} Vendors
+              </span>
+              {totalCustomerPrepaid > 0 && (
+                <>
+                  <span aria-hidden="true">&middot;</span>
+                  <span className="text-amber-600 dark:text-amber-400 tabular-nums">
+                    +PKR {formatCurrency(totalCustomerPrepaid)} Adv.
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+        )}
+
+        {/* 15. Customer Receivable */}
+        {((user?.role !== 'limited_access' && user?.role !== 'sales_stock_only' && user?.role !== 'cashier') || user?.role === 'new_limited_access') && (
+        <div
+          onClick={() => { setReceivableModalTab('customers'); handleBoxClick("vendor-receivable"); }}
+          className="kpi-card p-4 xl:p-5 flex flex-col justify-between min-h-[148px] cursor-pointer relative overflow-hidden group"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300">Customer Receivable</h3>
+              <span className="text-[11px] font-urdu text-emerald-600 dark:text-emerald-400 block mt-0.5">وصولی</span>
+            </div>
+            <div className="w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+              <ArrowDownLeft className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="mt-3">
+            <div className={`text-xl xl:text-[22px] font-bold font-mono tabular-nums tracking-tight truncate ${totalCustomerReceivable > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-900 dark:text-slate-50'}`}>
+              PKR {formatCurrency(totalCustomerReceivable)}
+            </div>
+            <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
+                {customerBalances.filter(c => c.balance < 0).length} Customers
+              </span>
+              {totalVendorReceivableOnly > 0 && (
+                <>
+                  <span aria-hidden="true">&middot;</span>
+                  <span className="text-blue-600 dark:text-blue-400 tabular-nums">
+                    +PKR {formatCurrency(totalVendorReceivableOnly)} Adv.
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+        )}
+
+        {/* 16. Total Overall Expense */}
+        {user?.role !== 'sales_stock_only' && user?.role !== 'limited_access' && (
+        <div
+          onClick={() => navigate('/expenses')}
+          className="kpi-card p-4 xl:p-5 flex flex-col justify-between min-h-[148px] cursor-pointer relative overflow-hidden group"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-300">Overall Expenses</h3>
+              <span className="text-[11px] font-urdu text-slate-400 dark:text-slate-500 block mt-0.5">کل اخراجات</span>
+            </div>
+            <div className="w-8 h-8 rounded-lg bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+              <CreditCard className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="mt-3">
+            <div className="text-xl xl:text-[22px] font-bold font-mono tabular-nums text-slate-900 dark:text-slate-50 tracking-tight truncate">
+              PKR {formatCurrency(totalExpenses)}
+            </div>
+            <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="font-medium text-rose-600 dark:text-rose-400 tabular-nums">{expenseEntries.length} Entries</span>
+              <span aria-hidden="true">&middot;</span>
+              <span className="tabular-nums">Month {formatCurrency(monthlyExpenses)}</span>
             </div>
           </div>
         </div>
         )}
       </div>
+
+      {/* Real-Time Sales Activity Table */}
       {user?.role !== 'limited_access' && user?.role !== 'sales_stock_only' && (
-      <div className="card mt-8 bg-white dark:bg-slate-900 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700">
-        <div className="p-4 border-b border-slate-100 dark:border-slate-800/50 flex justify-between items-center bg-slate-50 dark:bg-slate-800/50 rounded-t-xl text-slate-700 dark:text-slate-200">
-          <h2 className="text-lg font-bold italic tracking-wide uppercase">Real-Time Sales Activity</h2>
-          <Link to="/sales" className="px-4 py-1.5 border border-slate-300 dark:border-slate-600 rounded text-sm text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium">VIEW ALL</Link>
+      <div className="card overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex justify-between items-center bg-slate-50/70 dark:bg-slate-900/50">
+          <div>
+            <h2 className="text-sm font-display font-bold text-slate-900 dark:text-slate-100 tracking-tight">Recent Sales Activity</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Latest counter and online transactions</p>
+          </div>
+          <Link
+            to="/sales"
+            className="px-3.5 py-1.5 border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0"
+          >
+            View All &rarr;
+          </Link>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="border-b border-slate-100 dark:border-slate-800/50">
-                <th className="p-4 text-sm font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wide">TXN ID</th>
-                <th className="p-4 text-sm font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wide">CUSTOMER</th>
-                <th className="p-4 text-sm font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wide">DATE</th>
-                <th className="p-4 text-sm font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wide">AMOUNT</th>
-                <th className="p-4 text-sm font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wide">STATUS</th>
+              <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider font-semibold text-slate-500 dark:text-slate-400 bg-slate-50/40 dark:bg-slate-900/30">
+                <th className="py-3 px-5">Invoice / Ref</th>
+                <th className="py-3 px-5">Customer</th>
+                <th className="py-3 px-5">Date &amp; Time</th>
+                <th className="py-3 px-5 text-right">Amount</th>
+                <th className="py-3 px-5 text-right">Status</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60 text-xs">
               {sortedSales.slice(0, 5).map(sale => {
-                const saleDate = sale.date || 0;
+                const saleTs = getSaleTime(sale);
+                const isReturn = sale.transactionType === 'Return';
                 return (
-                  <tr key={sale.id} className="border-b border-slate-50 hover:bg-slate-50 dark:hover:bg-slate-800/50">
-                    <td className="p-4 text-sm font-medium text-slate-700 dark:text-slate-200">{sale.id.slice(-6).toUpperCase()}</td>
-                    <td className="p-4 text-sm text-slate-600 dark:text-slate-300">{sale.customerName || 'Walk-in'}</td>
-                    <td className="p-4 text-sm text-slate-500 dark:text-slate-400">{saleDate.toLocaleString()}</td>
-                    <td className="p-4 text-sm font-semibold text-slate-700 dark:text-slate-200">PKR {formatCurrency(sale.total || 0)}</td>
-                    <td className="p-4">
-                      <span className={`px-2 py-1 rounded text-xs font-bold ${
-                        sale.transactionType === 'Return' ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'
-                      }`}>
-                        {sale.transactionType === 'Return' ? 'RETURNED' : 'COMPLETED'}
+                  <tr key={sale.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors">
+                    <td className="py-3.5 px-5 font-mono font-semibold text-slate-800 dark:text-slate-200">
+                      {sale.invoiceNo ? `#${sale.invoiceNo}` : sale.id.slice(-6).toUpperCase()}
+                    </td>
+                    <td className="py-3.5 px-5 text-slate-700 dark:text-slate-300 font-medium">
+                      {sale.customerName || 'Walk-in'}
+                    </td>
+                    <td className="py-3.5 px-5 text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                      {formatDateTime(saleTs)}
+                    </td>
+                    <td className="py-3.5 px-5 text-right font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
+                      PKR {formatCurrency(sale.total || 0)}
+                    </td>
+                    <td className="py-3.5 px-5 text-right font-semibold">
+                      <span className={`inline-flex items-center gap-1.5 ${isReturn ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                        <span className={`w-1.5 h-1.5 rounded-full ${isReturn ? 'bg-rose-500' : 'bg-emerald-500'}`} />
+                        {isReturn ? 'Returned' : 'Completed'}
                       </span>
                     </td>
                   </tr>
@@ -1148,7 +1757,9 @@ export function Dashboard() {
               })}
               {sortedSales.length === 0 && (
                 <tr>
-                  <td colSpan={5} className="p-8 text-center text-slate-500 dark:text-slate-400">No recent activity</td>
+                  <td colSpan={5} className="py-10 px-5 text-center text-xs text-slate-500 dark:text-slate-400">
+                    No recent sales recorded yet.
+                  </td>
                 </tr>
               )}
             </tbody>
@@ -1354,23 +1965,56 @@ export function Dashboard() {
                      </button>
                    </div>
 
-                   {/* Summary Stat Cards */}
+                   {/* Summary Stat Cards (Clickable Filters) */}
                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                     <div className="bg-slate-50 dark:bg-slate-800/50 rounded-xl p-3.5 border border-slate-200 dark:border-slate-700">
-                       <span className="text-xs font-bold tracking-wider text-slate-500 dark:text-slate-400 uppercase block">Total Monthly Sale</span>
+                     <button
+                       type="button"
+                       onClick={() => setModalSaleTab('all')}
+                       className={`text-left rounded-xl p-3.5 border transition-all cursor-pointer ${
+                         modalSaleTab === 'all'
+                           ? 'bg-slate-100 dark:bg-slate-800 border-slate-400 dark:border-slate-500 ring-2 ring-sky-500/30 shadow-sm'
+                           : 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 hover:border-slate-400'
+                       }`}
+                     >
+                       <div className="flex items-center justify-between">
+                         <span className="text-xs font-bold tracking-wider text-slate-500 dark:text-slate-400 uppercase block">Total Monthly Sale</span>
+                         <span className="text-[10px] font-bold text-sky-600 dark:text-sky-400">{modalSaleTab === 'all' ? 'Viewing' : 'Click →'}</span>
+                       </div>
                        <span className="text-xl font-black text-slate-800 dark:text-slate-100 block mt-1">PKR {formatCurrency(monthlySales)}</span>
                        <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mt-1 block">{monthlySuits} Suits ({monthlyBills} Bills)</span>
-                     </div>
-                     <div className="bg-emerald-50 dark:bg-emerald-950/30 rounded-xl p-3.5 border border-emerald-200 dark:border-emerald-800/50">
-                       <span className="text-xs font-bold tracking-wider text-emerald-600 dark:text-emerald-400 uppercase block">In-Store Sales (اسٹور سیل)</span>
+                     </button>
+                     <button
+                       type="button"
+                       onClick={() => setModalSaleTab('instore')}
+                       className={`text-left rounded-xl p-3.5 border transition-all cursor-pointer ${
+                         modalSaleTab === 'instore'
+                           ? 'bg-emerald-100/80 dark:bg-emerald-950/60 border-emerald-500 ring-2 ring-emerald-500/30 shadow-sm'
+                           : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/50 hover:border-emerald-400'
+                       }`}
+                     >
+                       <div className="flex items-center justify-between">
+                         <span className="text-xs font-bold tracking-wider text-emerald-600 dark:text-emerald-400 uppercase block">In-Store Sales (اسٹور سیل)</span>
+                         <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400">{modalSaleTab === 'instore' ? 'Viewing' : 'Click →'}</span>
+                       </div>
                        <span className="text-xl font-black text-emerald-700 dark:text-emerald-300 block mt-1">PKR {formatCurrency(monthlyInStoreSales)}</span>
                        <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400 mt-1 block">{inStoreSuitsCount} Suits ({monthlyInStoreTransactions.length} Bills)</span>
-                     </div>
-                     <div className="bg-sky-50 dark:bg-sky-950/30 rounded-xl p-3.5 border border-sky-200 dark:border-sky-800/50">
-                       <span className="text-xs font-bold tracking-wider text-sky-600 dark:text-sky-400 uppercase block">Online Sales (آن لائن سیل)</span>
+                     </button>
+                     <button
+                       type="button"
+                       onClick={() => setModalSaleTab('online')}
+                       className={`text-left rounded-xl p-3.5 border transition-all cursor-pointer ${
+                         modalSaleTab === 'online'
+                           ? 'bg-sky-100/80 dark:bg-sky-950/60 border-sky-500 ring-2 ring-sky-500/30 shadow-sm'
+                           : 'bg-sky-50 dark:bg-sky-950/30 border-sky-200 dark:border-sky-800/50 hover:border-sky-400'
+                       }`}
+                     >
+                       <div className="flex items-center justify-between">
+                         <span className="text-xs font-bold tracking-wider text-sky-600 dark:text-sky-400 uppercase block">Online Sales (آن لائن سیل)</span>
+                         <span className="text-[10px] font-bold text-sky-600 dark:text-sky-400">{modalSaleTab === 'online' ? 'Viewing' : 'Click →'}</span>
+                       </div>
                        <span className="text-xl font-black text-sky-700 dark:text-sky-300 block mt-1">PKR {formatCurrency(monthlyOnlineSales)}</span>
                        <span className="text-[11px] font-medium text-sky-600 dark:text-sky-400 mt-1 block">{onlineSuitsCount} Suits ({monthlyOnlineTransactions.length} Bills)</span>
-                     </div>
+                     </button>
                    </div>
 
                    {/* Tab Switcher */}
@@ -1569,28 +2213,71 @@ export function Dashboard() {
                ) : activeModal !== 'stock' ? (
                  <div className="w-full flex flex-col gap-4">
                    {['daily-sale', 'daily-profit', 'monthly-profit', 'total-sale', 'total-profit'].includes(activeModal) && (
-                     <div className="flex bg-slate-50 dark:bg-slate-800/50 rounded-xl p-4 border border-slate-100 dark:border-slate-800/50 justify-between items-center shadow-sm">
-                       <div className="flex flex-col">
-                         <span className="text-xs font-bold tracking-wider text-slate-500 dark:text-slate-400 uppercase">In-Store {activeModal.includes('profit') ? 'Profit' : 'Sales'}</span>
-                         <span className="text-lg font-black text-slate-800 dark:text-slate-100">PKR {formatCurrency(
-                           activeModal === 'daily-profit' ? dailyInStoreProfit + (activeOffsets?.dailyOffsetDate === selectedDailyDateStr ? (Number(activeOffsets?.dailyProfit) || 0) : 0) :
-                           activeModal === 'daily-sale' ? dailyInStoreSales + (activeOffsets?.dailyOffsetDate === selectedDailyDateStr ? (Number(activeOffsets?.dailySales) || 0) : 0) :
-                           activeModal === 'monthly-profit' ? monthlyInStoreProfit :
-                           activeModal === 'total-profit' ? totalInStoreProfit :
-                           totalInStoreSales
-                         )}</span>
+                     <div className="flex flex-col gap-2">
+                       <div className="grid grid-cols-2 gap-3">
+                         <button
+                           type="button"
+                           onClick={() => setModalSaleTab(modalSaleTab === 'instore' ? 'all' : 'instore')}
+                           className={`flex flex-col text-left rounded-xl p-3.5 border transition-all cursor-pointer shadow-sm ${
+                             modalSaleTab === 'instore'
+                               ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-500 ring-2 ring-emerald-500/30'
+                               : 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 hover:border-emerald-400'
+                           }`}
+                           title="Click to filter In-Store entries"
+                         >
+                           <div className="flex items-center justify-between w-full">
+                             <span className="text-xs font-bold tracking-wider text-slate-600 dark:text-slate-300 uppercase">In-Store {activeModal.includes('profit') ? 'Profit' : 'Sales'}</span>
+                             <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400">
+                               {modalSaleTab === 'instore' ? 'Filtered (Show All)' : 'Click for Entries →'}
+                             </span>
+                           </div>
+                           <span className="text-lg font-black text-slate-800 dark:text-slate-100 mt-1">PKR {formatCurrency(
+                             activeModal === 'daily-profit' ? dailyInStoreProfit + (activeOffsets?.dailyOffsetDate === selectedDailyDateStr ? (Number(activeOffsets?.dailyProfit) || 0) : 0) :
+                             activeModal === 'daily-sale' ? dailyInStoreSales + (activeOffsets?.dailyOffsetDate === selectedDailyDateStr ? (Number(activeOffsets?.dailySales) || 0) : 0) :
+                             activeModal === 'monthly-profit' ? monthlyInStoreProfit :
+                             activeModal === 'total-profit' ? totalInStoreProfit :
+                             totalInStoreSales
+                           )}</span>
+                         </button>
+                         <button
+                           type="button"
+                           onClick={() => setModalSaleTab(modalSaleTab === 'online' ? 'all' : 'online')}
+                           className={`flex flex-col text-left rounded-xl p-3.5 border transition-all cursor-pointer shadow-sm ${
+                             modalSaleTab === 'online'
+                               ? 'bg-sky-50 dark:bg-sky-950/50 border-sky-500 ring-2 ring-sky-500/30'
+                               : 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 hover:border-sky-400'
+                           }`}
+                           title="Click to filter Online entries"
+                         >
+                           <div className="flex items-center justify-between w-full">
+                             <span className="text-xs font-bold tracking-wider text-sky-600 dark:text-sky-400 uppercase">Online {activeModal.includes('profit') ? 'Profit' : 'Sales'}</span>
+                             <span className="text-[10px] font-bold text-sky-600 dark:text-sky-400">
+                               {modalSaleTab === 'online' ? 'Filtered (Show All)' : 'Click for Entries →'}
+                             </span>
+                           </div>
+                           <span className="text-lg font-black text-sky-700 dark:text-sky-300 mt-1">PKR {formatCurrency(
+                             activeModal === 'daily-profit' ? dailyOnlineProfit :
+                             activeModal === 'daily-sale' ? dailyOnlineSales :
+                             activeModal === 'monthly-profit' ? monthlyOnlineProfit :
+                             activeModal === 'total-profit' ? totalOnlineProfit :
+                             totalOnlineSales
+                           )}</span>
+                         </button>
                        </div>
-                       <div className="h-10 w-px bg-slate-200"></div>
-                       <div className="flex flex-col text-right">
-                         <span className="text-xs font-bold tracking-wider text-sky-600 uppercase">Online {activeModal.includes('profit') ? 'Profit' : 'Sales'}</span>
-                         <span className="text-lg font-black text-sky-700">PKR {formatCurrency(
-                           activeModal === 'daily-profit' ? dailyOnlineProfit :
-                           activeModal === 'daily-sale' ? dailyOnlineSales :
-                           activeModal === 'monthly-profit' ? monthlyOnlineProfit :
-                           activeModal === 'total-profit' ? totalOnlineProfit :
-                           totalOnlineSales
-                         )}</span>
-                       </div>
+                       {modalSaleTab !== 'all' && (
+                         <div className="flex items-center justify-between px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs">
+                           <span className="font-semibold text-slate-700 dark:text-slate-200">
+                             Showing only <span className="font-bold uppercase">{modalSaleTab === 'online' ? 'Online' : 'In-Store'}</span> entries
+                           </span>
+                           <button
+                             type="button"
+                             onClick={() => setModalSaleTab('all')}
+                             className="text-sky-600 dark:text-sky-400 font-bold hover:underline cursor-pointer"
+                           >
+                             Show All Entries
+                           </button>
+                         </div>
+                       )}
                      </div>
                    )}
                    <div className="overflow-x-auto">
@@ -1607,8 +2294,14 @@ export function Dashboard() {
                       <tbody>
                         {sortedSales.filter(sale => {
                             const saleDate = getSaleTime(sale);
-                            if (activeModal?.startsWith('daily')) return isSaleOnDate(saleDate, selectedDailyDateStr);
-                            if (activeModal?.startsWith('monthly')) return isSaleInMonth(saleDate, selectedMonthStr);
+                            const matchesTime = activeModal?.startsWith('daily')
+                              ? isSaleOnDate(saleDate, selectedDailyDateStr)
+                              : activeModal?.startsWith('monthly')
+                              ? isSaleInMonth(saleDate, selectedMonthStr)
+                              : true;
+                            if (!matchesTime) return false;
+                            if (modalSaleTab === 'online') return sale.saleType === 'Online';
+                            if (modalSaleTab === 'instore') return sale.saleType !== 'Online';
                             return true;
                         }).map(sale => (
                             <tr key={sale.id} className="border-b border-slate-50 hover:bg-slate-50 dark:hover:bg-slate-800/50">
@@ -1799,195 +2492,225 @@ export function Dashboard() {
       {/* Vendor Balances Modal (Dynamic for Payable/Receivable) */}
       {(activeModal === 'vendor-payable' || activeModal === 'vendor-receivable') && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm print:hidden">
-          <div className={`bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full ${activeModal === 'vendor-receivable' ? 'max-w-5xl' : 'max-w-2xl'} overflow-hidden flex flex-col max-h-[90vh]`}>
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-4xl overflow-hidden flex flex-col max-h-[90vh]">
             <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex justify-between items-center bg-slate-50 dark:bg-slate-800/50">
               <div>
-                <h2 className="text-lg font-bold text-slate-800 dark:text-slate-100">
-                  {activeModal === 'vendor-payable' ? 'Total Payables (دینا ہے)' : 'Total Receivables (وصولی)'}
+                <h2 className="text-lg font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                  {activeModal === 'vendor-payable' ? (
+                    <>
+                      <span className="text-rose-600">Vendor Payables &amp; Outstanding Liabilities</span>
+                      <span className="text-xs bg-rose-100 text-rose-700 px-2 py-0.5 rounded font-bold">دینا ہے</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="text-emerald-600">Customer Accounts Receivable &amp; Recovery</span>
+                      <span className="text-xs bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded font-bold">وصولی (لینا ہے)</span>
+                    </>
+                  )}
                 </h2>
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-slate-500 mt-0.5">
                   {activeModal === 'vendor-payable' 
-                    ? 'Money you owe to Vendors and Customers' 
-                    : 'Money to be received from Vendors and Customers'}
+                    ? 'Amounts owed to suppliers and vendor accounts (matches Vendor Balances Statement)' 
+                    : 'Amounts to be recovered from customer accounts (matches Customer Accounts Receivable Statement)'}
                 </p>
               </div>
-              <button onClick={() => setActiveModal(null)} className="text-slate-400 hover:text-slate-600 transition-colors p-2 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-full">
+              <button onClick={() => setActiveModal(null)} className="text-slate-400 hover:text-slate-600 transition-colors p-2 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-full cursor-pointer">
                 <X className="w-5 h-5" />
               </button>
             </div>
-            
-            <div className="p-0 overflow-y-auto flex-1">
-              {activeModal === 'vendor-receivable' ? (
-                <div className="grid grid-cols-1 md:grid-cols-2 divide-x divide-slate-100 dark:divide-slate-800 h-full">
-                  {/* Left Column: Customer Receivables */}
-                  <div className="flex flex-col h-full">
-                    <div className="bg-sky-50/50 dark:bg-sky-950/20 p-3 border-b border-slate-100 dark:border-slate-800 sticky top-0 z-20">
-                      <h3 className="text-sm font-bold text-sky-800 dark:text-sky-300 flex justify-between items-center">
-                        <span>Customer Receivables (کسٹمر سے لینا ہے)</span>
-                        <span className="text-rose-600 bg-rose-50 dark:bg-rose-950 px-2 py-0.5 rounded text-xs">PKR {formatCurrency(totalCustomerReceivable)}</span>
-                      </h3>
-                    </div>
-                    <div className="flex-1">
-                      <table className="w-full text-left border-collapse">
-                        <thead className="sticky top-[45px] bg-white dark:bg-slate-900 z-10 shadow-sm">
-                          <tr className="border-b border-slate-100 dark:border-slate-800">
-                            <th className="p-3 text-[10px] font-bold text-slate-500 uppercase tracking-wider">Customer Name</th>
-                            <th className="p-3 text-[10px] font-bold text-slate-500 uppercase tracking-wider text-right">Balance</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-50 dark:divide-slate-800">
-                          {customerBalances
-                            .filter(c => c.balance < 0)
-                            .sort((a, b) => Math.abs(b.balance) - Math.abs(a.balance))
-                            .map(customer => (
-                            <tr key={`c-${customer.id}`} className="hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors">
-                              <td className="p-3">
-                                <div className="font-semibold text-slate-800 dark:text-slate-200 text-sm">{customer.name}</div>
-                                <div className="text-[10px] text-slate-400 font-mono uppercase">{customer.id.slice(-6)}</div>
-                              </td>
-                              <td className="p-3 text-right">
-                                <div className="font-mono font-bold text-rose-600 text-sm">
-                                  PKR {formatCurrency(Math.abs(customer.balance))}
-                                </div>
-                              </td>
-                            </tr>
-                          ))}
-                          {customerBalances.filter(c => c.balance < 0).length === 0 && (
-                            <tr>
-                              <td colSpan={2} className="p-8 text-center text-slate-500 text-sm italic">No customer receivables</td>
-                            </tr>
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
 
-                  {/* Right Column: Vendor Receivables */}
-                  <div className="flex flex-col h-full">
-                    <div className="bg-emerald-50/50 dark:bg-emerald-950/20 p-3 border-b border-slate-100 dark:border-slate-800 sticky top-0 z-20">
-                      <h3 className="text-sm font-bold text-emerald-800 dark:text-emerald-300 flex justify-between items-center">
-                        <span>Vendor Receivables (وینڈر سے لینا ہے)</span>
-                        <span className="text-emerald-600 bg-emerald-50 dark:bg-emerald-950 px-2 py-0.5 rounded text-xs">PKR {formatCurrency(totalVendorReceivableOnly)}</span>
-                      </h3>
-                    </div>
-                    <div className="flex-1">
-                      <table className="w-full text-left border-collapse">
-                        <thead className="sticky top-[45px] bg-white dark:bg-slate-900 z-10 shadow-sm">
-                          <tr className="border-b border-slate-100 dark:border-slate-800">
-                            <th className="p-3 text-[10px] font-bold text-slate-500 uppercase tracking-wider">Vendor Name</th>
-                            <th className="p-3 text-[10px] font-bold text-slate-500 uppercase tracking-wider text-right">Balance</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-50 dark:divide-slate-800">
-                          {vendorBalances
-                            .filter(v => v.balance > 0)
-                            .sort((a, b) => Math.abs(b.balance) - Math.abs(a.balance))
-                            .map(vendor => (
-                            <tr key={`v-${vendor.id}`} className="hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors">
-                              <td className="p-3">
-                                <div className="font-semibold text-slate-800 dark:text-slate-200 text-sm">{vendor.name}</div>
-                                <div className="text-[10px] text-slate-400 font-mono uppercase">{vendor.id.slice(-6)}</div>
-                              </td>
-                              <td className="p-3 text-right">
-                                <div className="font-mono font-bold text-emerald-600 text-sm">
-                                  PKR {formatCurrency(Math.abs(vendor.balance))}
-                                </div>
-                              </td>
-                            </tr>
-                          ))}
-                          {vendorBalances.filter(v => v.balance > 0).length === 0 && (
-                            <tr>
-                              <td colSpan={2} className="p-8 text-center text-slate-500 text-sm italic">No vendor receivables</td>
-                            </tr>
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                </div>
+            {/* Modal Tabs Header */}
+            <div className="flex border-b border-slate-200 dark:border-slate-800 bg-slate-100/60 dark:bg-slate-900/40 px-6 pt-2">
+              {activeModal === 'vendor-payable' ? (
+                <>
+                  <button
+                    onClick={() => setPayableModalTab('vendors')}
+                    className={`px-4 py-2 text-xs font-bold uppercase tracking-wider border-b-2 transition-colors cursor-pointer ${
+                      payableModalTab === 'vendors'
+                        ? 'border-rose-600 text-rose-600 bg-white dark:bg-slate-900 rounded-t-md'
+                        : 'border-transparent text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    Vendors to Pay ({vendorBalances.filter(v => v.balance < 0).length})
+                  </button>
+                  <button
+                    onClick={() => setPayableModalTab('customers')}
+                    className={`px-4 py-2 text-xs font-bold uppercase tracking-wider border-b-2 transition-colors cursor-pointer ${
+                      payableModalTab === 'customers'
+                        ? 'border-amber-600 text-amber-600 bg-white dark:bg-slate-900 rounded-t-md'
+                        : 'border-transparent text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    Customer Advances ({customerBalances.filter(c => c.balance > 0).length})
+                  </button>
+                  <button
+                    onClick={() => setPayableModalTab('all')}
+                    className={`px-4 py-2 text-xs font-bold uppercase tracking-wider border-b-2 transition-colors cursor-pointer ${
+                      payableModalTab === 'all'
+                        ? 'border-slate-800 text-slate-800 dark:text-slate-100 dark:border-slate-100 bg-white dark:bg-slate-900 rounded-t-md'
+                        : 'border-transparent text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    All Combined
+                  </button>
+                </>
               ) : (
-                <table className="w-full text-left border-collapse">
-                  <thead className="sticky top-0 bg-white dark:bg-slate-900 z-10 shadow-sm">
-                    <tr className="border-b border-slate-100 dark:border-slate-800">
-                      <th className="p-4 text-[10px] font-bold text-slate-500 uppercase tracking-wider">Party Name</th>
-                      <th className="p-4 text-[10px] font-bold text-slate-500 uppercase tracking-wider text-right">Balance</th>
-                      <th className="p-4 text-[10px] font-bold text-slate-500 uppercase tracking-wider text-right">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-50 dark:divide-slate-800">
-                    {/* Unified List Section */}
-                    {[
-                      ...vendorBalances.map(v => ({ ...v, partyType: 'Vendor' })),
-                      ...customerBalances.map(c => ({ ...c, partyType: 'Customer' }))
-                    ]
-                      .filter(party => {
-                        if (activeModal === 'vendor-payable') {
-                          // Vendor (bal < 0) = Payable, Customer (bal > 0) = Payable (Advance)
-                          return party.partyType === 'Vendor' ? party.balance < 0 : party.balance > 0;
-                        } else {
-                          // Vendor (bal > 0) = Receivable (Advance), Customer (bal < 0) = Receivable (Debt)
-                          return party.partyType === 'Vendor' ? party.balance > 0 : party.balance < 0;
-                        }
-                      })
-                      .sort((a, b) => Math.abs(b.balance) - Math.abs(a.balance))
-                      .map(party => (
-                      <tr key={`${party.partyType}-${party.id}`} className="hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors">
-                        <td className="p-4">
-                          <div className="font-semibold text-slate-800 dark:text-slate-200">{party.name}</div>
-                          <div className="text-[10px] text-slate-400 font-mono uppercase">{party.partyType} • {party.id.slice(-6)}</div>
-                        </td>
-                        <td className="p-4 text-right">
-                          <div className={`font-mono font-bold ${
-                            (party.partyType === 'Vendor' ? party.balance < 0 : party.balance > 0) 
-                              ? 'text-rose-600' 
-                              : 'text-emerald-600'
-                          }`}>
-                            PKR {formatCurrency(Math.abs(party.balance))}
-                          </div>
-                        </td>
-                        <td className="p-4 text-right">
-                          <span className={`px-2 py-1 rounded text-[10px] font-bold uppercase tracking-tight ${
-                            (party.partyType === 'Vendor' ? party.balance < 0 : party.balance > 0)
-                              ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300' 
-                              : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
-                          }`}>
-                            {party.partyType === 'Vendor' 
-                              ? (party.balance < 0 ? 'Payable (دینا ہے)' : 'Receivable (لینا ہے)') 
-                              : (party.balance > 0 ? 'Payable (دینا ہے)' : 'Receivable (لینا ہے)')}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
-
-                    {/* Empty State */}
-                    {[
-                      ...vendorBalances.map(v => ({ ...v, partyType: 'Vendor' })),
-                      ...customerBalances.map(c => ({ ...c, partyType: 'Customer' }))
-                    ]
-                      .filter(party => {
-                        if (activeModal === 'vendor-payable') {
-                          return party.partyType === 'Vendor' ? party.balance < 0 : party.balance > 0;
-                        } else {
-                          return party.partyType === 'Vendor' ? party.balance > 0 : party.balance < 0;
-                        }
-                      }).length === 0 && (
-                      <tr>
-                        <td colSpan={3} className="p-8 text-center text-slate-500">
-                          No outstanding records found
-                        </td>
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
+                <>
+                  <button
+                    onClick={() => setReceivableModalTab('customers')}
+                    className={`px-4 py-2 text-xs font-bold uppercase tracking-wider border-b-2 transition-colors cursor-pointer ${
+                      receivableModalTab === 'customers'
+                        ? 'border-emerald-600 text-emerald-600 bg-white dark:bg-slate-900 rounded-t-md'
+                        : 'border-transparent text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    Customers with Due ({customerBalances.filter(c => c.balance < 0).length})
+                  </button>
+                  <button
+                    onClick={() => setReceivableModalTab('vendors')}
+                    className={`px-4 py-2 text-xs font-bold uppercase tracking-wider border-b-2 transition-colors cursor-pointer ${
+                      receivableModalTab === 'vendors'
+                        ? 'border-indigo-600 text-indigo-600 bg-white dark:bg-slate-900 rounded-t-md'
+                        : 'border-transparent text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    Vendor Advances ({vendorBalances.filter(v => v.balance > 0).length})
+                  </button>
+                  <button
+                    onClick={() => setReceivableModalTab('all')}
+                    className={`px-4 py-2 text-xs font-bold uppercase tracking-wider border-b-2 transition-colors cursor-pointer ${
+                      receivableModalTab === 'all'
+                        ? 'border-slate-800 text-slate-800 dark:text-slate-100 dark:border-slate-100 bg-white dark:bg-slate-900 rounded-t-md'
+                        : 'border-transparent text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    All Combined
+                  </button>
+                </>
               )}
             </div>
             
-            <div className="p-4 border-t border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/30 flex justify-between items-center shrink-0">
-              <div className="text-xs font-bold text-slate-500 uppercase">
-                {activeModal === 'vendor-payable' ? 'Total Payable Sum' : 'Grand Total Receivable'}
+            <div className="p-0 overflow-y-auto flex-1">
+              <table className="w-full text-left border-collapse">
+                <thead className="sticky top-0 bg-white dark:bg-slate-900 z-10 shadow-xs">
+                  <tr className="border-b border-slate-100 dark:border-slate-800 text-xs font-semibold uppercase text-slate-500 dark:text-slate-400">
+                    <th className="p-4">Party Name</th>
+                    <th className="p-4">Phone / Contact</th>
+                    <th className="p-4 text-right">Outstanding Amount</th>
+                    <th className="p-4 text-center">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-50 dark:divide-slate-800 text-sm">
+                  {/* List generation based on active modal & selected tab */}
+                  {(() => {
+                    let items: any[] = [];
+                    if (activeModal === 'vendor-payable') {
+                      if (payableModalTab === 'vendors') {
+                        items = vendorBalances
+                          .filter(v => v.balance < 0)
+                          .map(v => ({ ...v, partyType: 'Vendor', dueAmount: Math.abs(v.balance), isPayable: true }));
+                      } else if (payableModalTab === 'customers') {
+                        items = customerBalances
+                          .filter(c => c.balance > 0)
+                          .map(c => ({ ...c, partyType: 'Customer (Advance)', dueAmount: c.balance, isPayable: true }));
+                      } else {
+                        items = [
+                          ...vendorBalances.filter(v => v.balance < 0).map(v => ({ ...v, partyType: 'Vendor', dueAmount: Math.abs(v.balance), isPayable: true })),
+                          ...customerBalances.filter(c => c.balance > 0).map(c => ({ ...c, partyType: 'Customer (Advance)', dueAmount: c.balance, isPayable: true }))
+                        ];
+                      }
+                    } else {
+                      if (receivableModalTab === 'customers') {
+                        items = customerBalances
+                          .filter(c => c.balance < 0)
+                          .map(c => ({ ...c, partyType: 'Customer', dueAmount: Math.abs(c.balance), isPayable: false }));
+                      } else if (receivableModalTab === 'vendors') {
+                        items = vendorBalances
+                          .filter(v => v.balance > 0)
+                          .map(v => ({ ...v, partyType: 'Vendor (Advance)', dueAmount: v.balance, isPayable: false }));
+                      } else {
+                        items = [
+                          ...customerBalances.filter(c => c.balance < 0).map(c => ({ ...c, partyType: 'Customer', dueAmount: Math.abs(c.balance), isPayable: false })),
+                          ...vendorBalances.filter(v => v.balance > 0).map(v => ({ ...v, partyType: 'Vendor (Advance)', dueAmount: v.balance, isPayable: false }))
+                        ];
+                      }
+                    }
+
+                    items.sort((a, b) => b.dueAmount - a.dueAmount);
+
+                    if (items.length === 0) {
+                      return (
+                        <tr>
+                          <td colSpan={4} className="p-8 text-center text-slate-500 italic">
+                            No records found for this category.
+                          </td>
+                        </tr>
+                      );
+                    }
+
+                    return items.map(item => (
+                      <tr key={`${item.partyType}-${item.id}`} className="hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors">
+                        <td className="p-4">
+                          <div className="font-semibold text-slate-800 dark:text-slate-100">{item.name}</div>
+                          <div className="text-[10px] text-slate-400 font-mono uppercase">{item.partyType} • ID: {item.id.slice(-6)}</div>
+                        </td>
+                        <td className="p-4 text-xs text-slate-600 dark:text-slate-300 font-mono">
+                          {item.phone || '-'}
+                          {item.city ? ` (${item.city})` : ''}
+                        </td>
+                        <td className="p-4 text-right">
+                          <div className={`font-mono font-bold text-base ${item.isPayable ? 'text-rose-600' : 'text-emerald-600'}`}>
+                            PKR {formatCurrency(item.dueAmount)}
+                          </div>
+                        </td>
+                        <td className="p-4 text-center">
+                          <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-tight ${
+                            item.isPayable 
+                              ? 'bg-rose-50 text-rose-700 dark:bg-rose-950 dark:text-rose-300 border border-rose-200' 
+                              : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-200'
+                          }`}>
+                            {item.isPayable ? 'Payable (دینا ہے)' : 'Receivable (لینا ہے)'}
+                          </span>
+                        </td>
+                      </tr>
+                    ));
+                  })()}
+                </tbody>
+              </table>
+            </div>
+            
+            <div className="p-4 border-t border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/30 flex flex-col sm:flex-row justify-between items-center gap-3 shrink-0">
+              <div className="flex items-center gap-3">
+                {activeModal === 'vendor-payable' ? (
+                  <button
+                    onClick={() => { setActiveModal(null); navigate('/vendors'); }}
+                    className="text-xs font-semibold text-rose-700 dark:text-rose-300 hover:underline flex items-center gap-1 cursor-pointer"
+                  >
+                    Open Vendors Directory &amp; Print Full Statement &rarr;
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => { setActiveModal(null); navigate('/customers'); }}
+                    className="text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:underline flex items-center gap-1 cursor-pointer"
+                  >
+                    Open Customers Directory &amp; Print Full Statement &rarr;
+                  </button>
+                )}
               </div>
-              <div className={`text-lg font-black font-mono ${activeModal === 'vendor-payable' ? 'text-rose-600' : 'text-emerald-600'}`}>
-                PKR {formatCurrency(activeModal === 'vendor-payable' ? (totalVendorPayableOnly + totalCustomerPrepaid) : (totalVendorReceivableOnly + totalCustomerReceivable))}
+
+              <div className="flex items-center gap-3">
+                <div className="text-xs font-bold text-slate-500 uppercase">
+                  {activeModal === 'vendor-payable' 
+                    ? (payableModalTab === 'vendors' ? 'Total Vendor Payable:' : payableModalTab === 'customers' ? 'Total Customer Advance:' : 'Total Payable Liabilities:')
+                    : (receivableModalTab === 'customers' ? 'Total Customer Receivable:' : receivableModalTab === 'vendors' ? 'Total Vendor Advance:' : 'Total Receivables:')}
+                </div>
+                <div className={`text-xl font-black font-mono ${activeModal === 'vendor-payable' ? 'text-rose-600' : 'text-emerald-600'}`}>
+                  PKR {formatCurrency(
+                    activeModal === 'vendor-payable'
+                      ? (payableModalTab === 'vendors' ? totalVendorPayableOnly : payableModalTab === 'customers' ? totalCustomerPrepaid : (totalVendorPayableOnly + totalCustomerPrepaid))
+                      : (receivableModalTab === 'customers' ? totalCustomerReceivable : receivableModalTab === 'vendors' ? totalVendorReceivableOnly : (totalCustomerReceivable + totalVendorReceivableOnly))
+                  )}
+                </div>
               </div>
             </div>
           </div>
@@ -2077,6 +2800,197 @@ export function Dashboard() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* LOSS SUITES & BILLS MODAL */}
+      {activeModal === 'loss-suites' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/60 backdrop-blur-sm">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden border border-slate-200 dark:border-slate-800">
+            {/* Modal Header */}
+            <div className="p-4 sm:p-5 bg-gradient-to-r from-rose-600 to-rose-700 text-white flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <TrendingDown className="w-6 h-6 text-rose-200" />
+                  <h2 className="text-lg font-bold tracking-tight">Suites & Bills Sold at Loss (نقصان میں فروخت شدہ بلز اور سوٹس)</h2>
+                </div>
+                <p className="text-xs text-rose-100 mt-0.5">Showing all transactions and items where selling price was lower than cost price.</p>
+              </div>
+              <button 
+                onClick={() => setActiveModal(null)}
+                className="p-1.5 rounded-full bg-rose-800/60 hover:bg-rose-800 text-white transition-colors self-end sm:self-center"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Filter Tabs & Search Bar */}
+            <div className="p-4 bg-slate-50 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row justify-between items-center gap-3">
+              <div className="flex items-center gap-1.5 bg-white dark:bg-slate-900 p-1 rounded-xl border border-slate-200 dark:border-slate-700 w-full sm:w-auto">
+                <button
+                  onClick={() => setLossModalFilter('daily')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${lossModalFilter === 'daily' ? 'bg-rose-600 text-white shadow-sm' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'}`}
+                >
+                  Selected Date ({selectedDailyDateStr})
+                </button>
+                <button
+                  onClick={() => setLossModalFilter('monthly')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${lossModalFilter === 'monthly' ? 'bg-rose-600 text-white shadow-sm' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'}`}
+                >
+                  Selected Month ({formatMonthName(selectedMonthStr)})
+                </button>
+                <button
+                  onClick={() => setLossModalFilter('all')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${lossModalFilter === 'all' ? 'bg-rose-600 text-white shadow-sm' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'}`}
+                >
+                  All Time ({lossSalesList.length})
+                </button>
+              </div>
+
+              <div className="relative w-full sm:w-72">
+                <input
+                  type="text"
+                  placeholder="Search invoice #, customer, suite..."
+                  value={lossSearchQuery}
+                  onChange={(e) => setLossSearchQuery(e.target.value)}
+                  className="w-full pl-9 pr-3 py-1.5 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-rose-500"
+                />
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              </div>
+            </div>
+
+            {/* KPI Banner inside Modal */}
+            {(() => {
+              const filteredList = lossSalesList.filter(item => {
+                const sDate = getSaleTime(item.sale);
+                if (lossModalFilter === 'daily' && !isSaleOnDate(sDate, selectedDailyDateStr)) return false;
+                if (lossModalFilter === 'monthly' && !isSaleInMonth(sDate, selectedMonthStr)) return false;
+
+                const q = lossSearchQuery.toLowerCase().trim();
+                if (!q) return true;
+
+                const invNo = (item.sale.invoiceNo || item.sale.id || '').toLowerCase();
+                const custName = (item.sale.customerName || '').toLowerCase();
+                const itemsStr = item.lossItems.map(i => i.name.toLowerCase()).join(' ');
+
+                return invNo.includes(q) || custName.includes(q) || itemsStr.includes(q);
+              });
+
+              const totalLossInFilter = filteredList.reduce((acc, i) => acc + i.lossAmount, 0);
+              const totalSuitsInFilter = filteredList.reduce((acc, i) => acc + (i.totalSuitsInBill || 0), 0);
+
+              return (
+                <>
+                  <div className="grid grid-cols-3 gap-3 p-4 bg-rose-50/50 dark:bg-rose-950/20 border-b border-rose-100 dark:border-rose-900/50 text-center">
+                    <div className="p-2.5 rounded-xl bg-white dark:bg-slate-800 border border-rose-200 dark:border-rose-800/60 shadow-sm">
+                      <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase block">Total Loss Amount</span>
+                      <span className="text-lg font-black text-rose-600 dark:text-rose-400 block">PKR {formatCurrency(totalLossInFilter)}</span>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-white dark:bg-slate-800 border border-rose-200 dark:border-rose-800/60 shadow-sm">
+                      <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase block">Loss Invoices</span>
+                      <span className="text-lg font-black text-rose-600 dark:text-rose-400 block">{filteredList.length} Bills</span>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-white dark:bg-slate-800 border border-rose-200 dark:border-rose-800/60 shadow-sm">
+                      <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase block">Suits in Loss</span>
+                      <span className="text-lg font-black text-rose-600 dark:text-rose-400 block">{totalSuitsInFilter} Suits</span>
+                    </div>
+                  </div>
+
+                  {/* List Table */}
+                  <div className="p-4 overflow-y-auto flex-1 space-y-3">
+                    {filteredList.length === 0 ? (
+                      <div className="p-8 text-center text-slate-500 dark:text-slate-400">
+                        <TrendingDown className="w-8 h-8 text-slate-300 dark:text-slate-600 mx-auto mb-2" />
+                        <p className="font-semibold text-sm">No Loss Bills or Suites Found</p>
+                        <p className="text-xs text-slate-400 mt-1">All sales in this range were sold at or above cost price.</p>
+                      </div>
+                    ) : (
+                      filteredList.map(({ sale, saleCost, saleSubtotal, discount, netRevenue, lossAmount, lossItems }) => {
+                        const sDate = getSaleTime(sale);
+                        const bName = branches.find(b => b.id === sale.branchId)?.name || 'Branch';
+
+                        return (
+                          <div key={sale.id} className="p-4 rounded-xl bg-white dark:bg-slate-800 border border-rose-200 dark:border-rose-900/60 shadow-sm space-y-3">
+                            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2 border-b border-slate-100 dark:border-slate-700/80 pb-2.5">
+                              <div>
+                                <div className="flex items-center gap-2">
+                                  <span className="font-mono font-bold text-slate-800 dark:text-slate-100 text-sm">
+                                    Invoice #{sale.invoiceNo || sale.id.slice(-6).toUpperCase()}
+                                  </span>
+                                  <span className="text-[10px] font-bold bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 px-2 py-0.5 rounded">
+                                    {bName}
+                                  </span>
+                                  {sale.saleType === 'Online' && (
+                                    <span className="text-[10px] font-bold bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300 px-2 py-0.5 rounded">
+                                      Online
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                                  Customer: <strong className="text-slate-700 dark:text-slate-200">{sale.customerName || 'Walk-in'}</strong>
+                                  {sale.customerPhone && <span className="ml-1">({sale.customerPhone})</span>}
+                                  <span className="ml-3 font-mono text-[11px]">{formatDateTime(sDate)}</span>
+                                </div>
+                              </div>
+
+                              <div className="text-right flex flex-col items-end">
+                                <span className="text-xs font-bold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/60 px-2.5 py-1 rounded-lg border border-rose-200 dark:border-rose-800">
+                                  NET LOSS: -PKR {formatCurrency(lossAmount)}
+                                </span>
+                              </div>
+                            </div>
+
+                            {/* Suites / Items Breakdown */}
+                            <div className="bg-slate-50 dark:bg-slate-900/50 p-2.5 rounded-lg border border-slate-100 dark:border-slate-800 text-xs space-y-1">
+                              <span className="font-bold text-slate-500 dark:text-slate-400 uppercase text-[10px] block mb-1">
+                                Suites / Items in Bill:
+                              </span>
+                              {(sale.items || []).map((it: any, idx: number) => {
+                                let unitCost = it.cost;
+                                if (unitCost === undefined || unitCost === 0 || unitCost === null || isNaN(Number(unitCost))) {
+                                  const invItem = inventory.find(inv => inv.id === it.id);
+                                  unitCost = Number(invItem?.cost || 0);
+                                }
+                                const isItemLoss = Number(it.price) < Number(unitCost);
+
+                                return (
+                                  <div key={idx} className="flex justify-between items-center font-mono py-0.5 border-b border-slate-100 dark:border-slate-800/40 last:border-none">
+                                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                                      {it.name} <span className="text-slate-400">x{it.qty}</span>
+                                    </span>
+                                    <div className="flex items-center gap-3">
+                                      <span className="text-slate-500">Cost: PKR {formatCurrency(unitCost)}</span>
+                                      <span className="text-slate-700 dark:text-slate-200 font-bold">Sale Rate: PKR {formatCurrency(it.price)}</span>
+                                      {isItemLoss && (
+                                        <span className="text-[10px] font-bold text-rose-600 bg-rose-100 dark:bg-rose-950 px-1.5 py-0.5 rounded">
+                                          Loss: -PKR {formatCurrency((unitCost - Number(it.price)) * Number(it.qty))}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+
+                            {/* Financial Totals summary row */}
+                            <div className="flex justify-between items-center text-xs text-slate-600 dark:text-slate-400 pt-1">
+                              <div>
+                                Total Cost: <strong className="text-slate-800 dark:text-slate-200 font-mono">PKR {formatCurrency(saleCost)}</strong>
+                                {discount > 0 && <span className="ml-2 text-amber-600">(Discount: PKR {formatCurrency(discount)})</span>}
+                              </div>
+                              <div>
+                                Selling Total: <strong className="text-sky-600 font-mono font-bold">PKR {formatCurrency(sale.total || netRevenue)}</strong>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </>
+              );
+            })()}
           </div>
         </div>
       )}
@@ -2254,6 +3168,360 @@ export function Dashboard() {
           <p className="text-[9px] text-gray-500 text-center mt-6">
             Computer generated report &bull; Manzoor Collection POS &bull; {new Date().toLocaleDateString()}
           </p>
+        </div>
+      )}
+
+      {/* Modal for setting / editing Daily Opening Galla */}
+      {showOpeningCashModal && (
+        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+          <div className="bg-white dark:bg-[#111827] rounded-xl shadow-xl max-w-md w-full p-6 border border-slate-200 dark:border-slate-800">
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-lg bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400 flex items-center justify-center">
+                  <Coins className="w-4 h-4" />
+                </div>
+                <div>
+                  <h2 className="text-base font-display font-semibold text-slate-900 dark:text-slate-100">Daily Opening Galla</h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 font-urdu">روزانہ کا پہلا پرانا کیش گلہ درج کریں</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowOpeningCashModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveDailyOpeningBalance} className="space-y-4">
+              <div className="bg-slate-50 dark:bg-[#0B1120] p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 text-xs text-slate-700 dark:text-slate-300 space-y-2">
+                <div className="flex justify-between font-medium text-slate-900 dark:text-slate-100">
+                  <span>Branch: {currentBranch?.name || 'Main Branch'}</span>
+                  <span className="font-mono tabular-nums">{selectedDailyDateStr}</span>
+                </div>
+                {!openingGallaInfo.isActive ? (
+                  <p className="text-[11px] font-urdu text-amber-700 dark:text-amber-400">
+                    پہلی بار Manual Opening Galla درج کریں — اس کے بعد اگلے دن سے پچھلے دن کا Actual Galla خودبخود اگلے دن کے Opening Galla میں شامل ہوتا رہے گا۔
+                  </p>
+                ) : openingGallaInfo.isAuto ? (
+                  <div className="bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200/80 dark:border-emerald-800/60 rounded-lg p-2.5 text-[11px] text-emerald-900 dark:text-emerald-200">
+                    <div className="font-semibold">
+                      Auto Carry-Forward Active (Anchor: {openingGallaInfo.anchorDate})
+                    </div>
+                    <div className="font-urdu mt-0.5">
+                      گزشتہ روز ({openingGallaInfo.previousDateStr}) کا Actual Galla (PKR {openingGallaInfo.openingGalla.toLocaleString()}) خودبخود شامل ہوا ہے۔ تبدیل کرنے کے لیے نیچے نئی رقم محفوظ کریں۔
+                    </div>
+                  </div>
+                ) : (
+                  <div className="bg-blue-50 dark:bg-blue-950/40 border border-blue-200/80 dark:border-blue-800/60 rounded-lg p-2.5 text-[11px] text-blue-900 dark:text-blue-200">
+                    <div className="font-semibold">
+                      Manual Entry Saved for {selectedDailyDateStr}
+                    </div>
+                    <div className="font-urdu mt-0.5">
+                      اس دن کے اختتامی Actual Galla سے اگلے دن کا Opening Galla خودبخود چلتا رہے گا۔
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Opening Cash Amount (PKR)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  required
+                  autoFocus
+                  placeholder="e.g. 5000"
+                  value={openingCashInput}
+                  onChange={(e) => setOpeningCashInput(e.target.value === '' ? '' : Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 px-3.5 py-2.5 bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 text-base font-mono font-bold tabular-nums focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 outline-none"
+                />
+              </div>
+
+              {/* Quick suggestion buttons */}
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                <span className="text-[11px] font-medium text-slate-400 w-full">Quick Set</span>
+                {[0, 1000, 2000, 5000, 10000, 20000].map(amt => (
+                  <button
+                    key={amt}
+                    type="button"
+                    onClick={() => setOpeningCashInput(amt)}
+                    className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-mono font-semibold tabular-nums hover:border-amber-400 hover:text-amber-700 dark:hover:text-amber-300 transition-colors cursor-pointer"
+                  >
+                    {amt === 0 ? '0' : `${(amt/1000).toFixed(0)}k`}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+                <div>
+                  {openingGallaInfo.isManual && openingGallaInfo.hasEarlierAnchor && (
+                    <button
+                      type="button"
+                      disabled={isSavingOpeningCash}
+                      onClick={handleRevertOpeningToAuto}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:hover:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-xs font-medium transition-colors disabled:opacity-50 cursor-pointer"
+                    >
+                      Revert to Auto
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowOpeningCashModal(false)}
+                    className="px-4 py-2 rounded-lg text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium transition-colors cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingOpeningCash}
+                    className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium text-xs transition-colors disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    {isSavingOpeningCash ? 'Saving...' : 'Save Opening Galla'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal for Actual Galla / Drawer Cash Breakdown */}
+      {showDrawerBreakdownModal && (
+        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+          <div className="bg-white dark:bg-[#111827] rounded-xl shadow-xl max-w-2xl w-full p-6 border border-slate-200 dark:border-slate-800 max-h-[90vh] flex flex-col">
+            <div className="flex items-center justify-between mb-4 pb-3 border-b border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+                  <Banknote className="w-4 h-4" />
+                </div>
+                <div>
+                  <h2 className="text-base font-display font-semibold text-slate-900 dark:text-slate-100">
+                    Actual Galla Breakdown
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {currentBranch?.name || 'Main Branch'} &middot; <span className="font-mono tabular-nums">{selectedDailyDateStr}</span>
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowDrawerBreakdownModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="overflow-y-auto space-y-4 pr-1 flex-1">
+              {/* Reconciliation Formula Grid */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-slate-800">
+                  <div className="flex items-center justify-between text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                    <span className="flex items-center gap-1">
+                      <span>1. Opening Galla (+)</span>
+                      {openingGallaInfo.isAuto && (
+                        <span className="text-[9px] font-semibold uppercase text-emerald-600 dark:text-emerald-400">AUTO</span>
+                      )}
+                      {openingGallaInfo.isManual && (
+                        <span className="text-[9px] font-semibold uppercase text-amber-600 dark:text-amber-400">MANUAL</span>
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowDrawerBreakdownModal(false);
+                        setOpeningCashInput(todayOpeningBalance !== 0 ? todayOpeningBalance : (openingGallaInfo.isManual ? 0 : ''));
+                        setShowOpeningCashModal(true);
+                      }}
+                      className="underline hover:text-amber-800 dark:hover:text-amber-300 cursor-pointer"
+                    >
+                      Edit
+                    </button>
+                  </div>
+                  <div className="text-base font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-1">
+                    PKR {drawerSummary.openingGalla.toLocaleString()}
+                  </div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 font-urdu mt-0.5">
+                    {openingGallaInfo.isAuto && openingGallaInfo.previousDateStr
+                      ? `گزشتہ روز (${openingGallaInfo.previousDateStr}) سے خودکار`
+                      : 'افتتاحی گلہ'}
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                    2. In-Store Cash Sale (+)
+                  </div>
+                  <div className="text-base font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-1">
+                    PKR {drawerSummary.inStoreCashSales.toLocaleString()}
+                  </div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 font-urdu mt-0.5">
+                    نقد کاؤنٹر سیل (آن لائن شامل نہیں)
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] font-medium text-blue-700 dark:text-blue-400">
+                    3. Owner Cash In (+)
+                  </div>
+                  <div className="text-base font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-1">
+                    PKR {drawerSummary.ownerCashIn.toLocaleString()}
+                  </div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 font-urdu mt-0.5">مالک سے کیش وصول</div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                    4. Cash Handover (-)
+                  </div>
+                  <div className="text-base font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-1">
+                    - PKR {drawerSummary.cashHandoversToOwner.toLocaleString()}
+                  </div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 font-urdu mt-0.5">مالک کو نقد دیا</div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                    5. Cash Expenses (-)
+                  </div>
+                  <div className="text-base font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-1">
+                    - PKR {drawerSummary.shopCashExpenses.toLocaleString()}
+                  </div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 font-urdu mt-0.5">دکان کے نقد اخراجات</div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                    6. Cash Returns (-)
+                  </div>
+                  <div className="text-base font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-1">
+                    - PKR {drawerSummary.inStoreCashReturns.toLocaleString()}
+                  </div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 font-urdu mt-0.5">واپسی نقد کیش</div>
+                </div>
+
+                {(drawerSummary.ledgerCashIn > 0 || drawerSummary.ledgerCashOut > 0) && (
+                  <>
+                    <div className="p-3 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800/60">
+                      <div className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                        7. Galla Vouchers In (+)
+                      </div>
+                      <div className="text-base font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-300 mt-1">
+                        + PKR {drawerSummary.ledgerCashIn.toLocaleString()}
+                      </div>
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400 font-urdu mt-0.5">کھاتہ واؤچر گلہ وصولی</div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-rose-50/70 dark:bg-rose-950/20 border border-rose-200 dark:border-rose-800/60">
+                      <div className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                        8. Galla Vouchers Out (-)
+                      </div>
+                      <div className="text-base font-mono font-bold tabular-nums text-rose-700 dark:text-rose-300 mt-1">
+                        - PKR {drawerSummary.ledgerCashOut.toLocaleString()}
+                      </div>
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400 font-urdu mt-0.5">کھاتہ واؤچر گلہ ادائیگی</div>
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {/* Net Result Bar */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-4 rounded-lg bg-emerald-600 text-white">
+                <div>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-emerald-100">
+                    Actual Galla / Net Cash in Drawer (=)
+                  </div>
+                  <div className="text-[11px] font-urdu text-emerald-100/90">
+                    کل سیل (PKR {formatCurrency(dailySales)}) میں سے بینک/آن لائن، اخراجات اور ہینڈ اوور نکال کر اصل دراز کیش
+                  </div>
+                </div>
+                <div className="text-xl font-mono font-bold tabular-nums">
+                  PKR {drawerSummary.netDrawerCash.toLocaleString()}
+                </div>
+              </div>
+
+              {/* Itemized Drawer Entries */}
+              <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+                <div className="bg-slate-50 dark:bg-slate-800/60 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 border-b border-slate-200 dark:border-slate-800 flex justify-between">
+                  <span>Today's Drawer Cash Entries ({drawerSummary.rows.length})</span>
+                  <span className="font-urdu text-slate-500 dark:text-slate-400">آج کے دراز کیش کا ریکارڈ</span>
+                </div>
+                {drawerSummary.rows.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                    No cash drawer entries recorded for {selectedDailyDateStr}.
+                  </div>
+                ) : (
+                  <div className="max-h-60 overflow-y-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead className="sticky top-0 bg-slate-50 dark:bg-[#0B1120] text-[11px] font-medium text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                        <tr>
+                          <th className="py-2 px-3">Type</th>
+                          <th className="py-2 px-3">Ref</th>
+                          <th className="py-2 px-3">Description</th>
+                          <th className="py-2 px-3 text-right">In (+)</th>
+                          <th className="py-2 px-3 text-right">Out (-)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {drawerSummary.rows.map((r) => (
+                          <tr key={r.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                            <td className="py-2 px-3 font-medium">
+                              <span className={`inline-flex items-center gap-1 text-[11px] ${
+                                r.inflow > 0
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-rose-600 dark:text-rose-400'
+                              }`}>
+                                {r.inflow > 0 ? <ArrowDownRight className="w-3 h-3" /> : <ArrowUpRight className="w-3 h-3" />}
+                                {r.label}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 font-mono text-slate-600 dark:text-slate-300">{r.voucherNo}</td>
+                            <td className="py-2 px-3 text-slate-700 dark:text-slate-300 max-w-[200px] truncate" title={r.description}>
+                              {r.description}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                              {r.inflow > 0 ? `+${r.inflow.toLocaleString()}` : '-'}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono font-semibold tabular-nums text-rose-600 dark:text-rose-400">
+                              {r.outflow > 0 ? `-${r.outflow.toLocaleString()}` : '-'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex justify-between items-center gap-3 pt-4 mt-4 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowDrawerBreakdownModal(false);
+                  navigate('/owner-account');
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium transition-colors cursor-pointer"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Full Cash Flow & Record Handover</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowDrawerBreakdownModal(false)}
+                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-medium transition-colors cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

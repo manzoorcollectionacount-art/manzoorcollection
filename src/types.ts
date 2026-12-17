@@ -64,6 +64,7 @@ export interface SaleItem {
   price: number;
   cost?: number;
   sku?: string;
+  barcode?: string;
   salePrice?: number;
 }
 
@@ -71,6 +72,7 @@ export interface InventoryItem {
   id: string;
   name: string;
   sku?: string;
+  barcode?: string;
   price: number;
   cost?: number;
   stock: number;
@@ -119,6 +121,14 @@ export interface LedgerEntry {
   type: 'IN' | 'OUT';
   amount: number;
   reference?: string;
+  voucherNo?: string;
+  paymentSource?: 'galla' | 'owner_account' | 'vendor_direct';
+  ownerAccountHead?: string;
+  accountName?: string;
+  ownerName?: string;
+  ownerTxId?: string;
+  paidByVendorId?: string;
+  linkedLedgerId?: string;
   customerId?: string;
   vendorId?: string;
   employeeId?: string;
@@ -200,15 +210,17 @@ export interface OwnerTransaction {
   amount: number;
   ownerName: string;
   handledBy?: string;
-  category?: 'Cash Handover' | 'Owner Drawing' | 'Owner Capital' | 'Online Received' | 'Sale Payment' | 'Other';
+  category?: 'Cash Handover' | 'Owner Drawing' | 'Owner Capital' | 'Online Received' | 'Sale Payment' | 'Ledger Payment' | 'Ledger Receipt' | 'Other';
   paymentMode?: 'Cash by Hand' | 'JazzCash' | 'Meezan Bank' | 'UBL Bank' | 'EasyPaisa' | 'Bank Transfer' | 'Online Account' | 'Cheque' | string;
   accountHead?: string; // e.g. 'Meezan Bank', 'UBL Bank', 'JazzCash', 'EasyPaisa', 'Owner Account', 'Shop Counter Cash'
+  paymentSource?: 'galla' | 'owner_account';
   trxId?: string; // Online transaction ID / Ref #
   senderName?: string; // Customer / client / sender name
   description: string;
   voucherNo?: string;
   saleInvoiceId?: string;
   saleInvoiceNo?: string;
+  saleType?: 'In-Store' | 'Online';
   ledgerId?: string;
   tenantId?: string;
   createdAt: any;

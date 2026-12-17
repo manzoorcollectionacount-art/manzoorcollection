@@ -3,7 +3,7 @@ import { useAuth } from '../context/AuthContext';
 import { useBranch } from '../context/BranchContext';
 import { db, safeGetDocs, safeCollectionSnapshot } from '../lib/firebase';
 import { collection, query, where, getDocs, doc, Timestamp, addDoc, setDoc, updateDoc, deleteDoc, onSnapshot, getDoc, writeBatch, runTransaction } from '../lib/customFirestore';
-import { ArrowRightLeft, PackagePlus, Search, AlertCircle, CheckCircle2, Building, Package, Plus, Minus, X, Inbox, History, Check, Printer, FileSpreadsheet, ChevronDown, ChevronUp, Layers, Filter, BarChart3, Clock, Ban, CheckCircle, User } from 'lucide-react';
+import { ArrowRightLeft, PackagePlus, Search, AlertCircle, CheckCircle2, Building, Package, Plus, Minus, X, Inbox, History, Check, Printer, FileSpreadsheet, ChevronDown, ChevronUp, Layers, Filter, BarChart3, Clock, Ban, CheckCircle, User, Table, LayoutGrid, ArrowDownLeft, ArrowUpRight } from 'lucide-react';
 import { printInvoice } from '../lib/print';
 import { recordActivityLog } from '../lib/activityLogger';
 
@@ -15,7 +15,9 @@ export function StockTransfer() {
   const actualBranches = branches.filter(b => b.id !== 'main');
 
   const [activeTab, setActiveTab] = useState<'send' | 'incoming' | 'history' | 'article_report'>('send');
-  const [historyTab, setHistoryTab] = useState<'sent' | 'received'>('sent');
+  const [historyTab, setHistoryTab] = useState<'all' | 'sent' | 'received'>('all');
+  const [historyViewMode, setHistoryViewMode] = useState<'ledger' | 'cards'>('ledger');
+  const [selectedLedgerBranchId, setSelectedLedgerBranchId] = useState<string>(activeBranchId || 'ALL');
   const [printTransfer, setPrintTransfer] = useState<any | null>(null);
   const [printLedger, setPrintLedger] = useState(false);
   const [lastCompletedTransfer, setLastCompletedTransfer] = useState<any | null>(null);
@@ -25,6 +27,9 @@ export function StockTransfer() {
     if (activeBranchId) {
       setSourceBranchId(activeBranchId);
       setArticleFilterFromBranch(activeBranchId);
+      if (selectedLedgerBranchId === 'ALL') {
+        setSelectedLedgerBranchId(activeBranchId);
+      }
     }
   }, [activeBranchId]);
 
@@ -76,54 +81,53 @@ export function StockTransfer() {
     return () => unsub();
   }, [sourceBranchId, user]);
   
-  const fetchTransfers = async () => {
+  useEffect(() => {
     setLoadingTransfers(true);
-    try {
-      const q = user?.role === 'super_admin' 
-        ? collection(db, 'stock_transfers')
-        : query(collection(db, 'stock_transfers'), where('tenantId', '==', user?.tenantId || user?.uid));
-      const snap = await safeGetDocs(q);
-      let items = snap.docs.map(doc => ({ id: doc.id, ...(doc.data() as any) }));
-      items.sort((a: any, b: any) => {
-        const bTime = b.date || b.createdAt?.toMillis?.() || b.createdAt?.seconds * 1000 || b.createdAt || 0;
-        const aTime = a.date || a.createdAt?.toMillis?.() || a.createdAt?.seconds * 1000 || a.createdAt || 0;
-        return bTime - aTime;
-      });
-      setTransfers(items);
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setLoadingTransfers(false);
-    }
-  };
+    const q = user?.role === 'super_admin'
+      ? collection(db, 'stock_transfers')
+      : query(collection(db, 'stock_transfers'), where('tenantId', '==', user?.tenantId || user?.uid));
+    const unsub = safeCollectionSnapshot(
+      q,
+      (snap) => {
+        const items = snap.docs.map((docSnap) => ({ id: docSnap.id, ...(docSnap.data() as any) }));
+        items.sort((a: any, b: any) => {
+          const bTime = b.date || b.createdAt?.toMillis?.() || b.createdAt?.seconds * 1000 || b.createdAt || 0;
+          const aTime = a.date || a.createdAt?.toMillis?.() || a.createdAt?.seconds * 1000 || a.createdAt || 0;
+          return bTime - aTime;
+        });
+        setTransfers(items);
+        setLoadingTransfers(false);
+      },
+      (err) => {
+        console.error(err);
+        setLoadingTransfers(false);
+      }
+    );
+    return () => unsub();
+  }, [user, activeBranchId]);
 
   useEffect(() => {
-    fetchTransfers();
-  }, [activeTab, user, activeBranchId]);
-
-  // Fetch inventory when source branch changes
-  const fetchSourceInventory = async () => {
     if (!sourceBranchId) {
       setSourceInventory([]);
+      setTransferList({});
       return;
     }
     setLoadingInventory(true);
-    try {
-      const q = query(collection(db, 'inventory'), where('branchId', '==', sourceBranchId));
-      const snap = await safeGetDocs(q);
-      const items = snap.docs.map(doc => ({ id: doc.id, ...(doc.data() as any) }));
-      // Filter out items with 0 stock
-      setSourceInventory(items.filter((item: any) => item.stock > 0));
-      setTransferList({});
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setLoadingInventory(false);
-    }
-  };
-
-  useEffect(() => {
-    fetchSourceInventory();
+    setTransferList({});
+    const q = query(collection(db, 'inventory'), where('branchId', '==', sourceBranchId));
+    const unsub = safeCollectionSnapshot(
+      q,
+      (snap) => {
+        const items = snap.docs.map((docSnap) => ({ id: docSnap.id, ...(docSnap.data() as any) }));
+        setSourceInventory(items.filter((item: any) => item.stock > 0));
+        setLoadingInventory(false);
+      },
+      (err) => {
+        console.error(err);
+        setLoadingInventory(false);
+      }
+    );
+    return () => unsub();
   }, [sourceBranchId, user]);
 
   const myIncomingTransfers = transfers.filter((t: any) => {
@@ -244,12 +248,6 @@ export function StockTransfer() {
         branchId: targetBranchId,
         user
       }).catch(() => {});
-
-      // Refresh inventory if current active branch is destination
-      if (activeBranchId === targetBranchId) {
-        fetchSourceInventory();
-      }
-
     } catch (err: any) {
       console.error(err);
       setErrorMsg(err.message || "Failed to receive stock transfer.");
@@ -328,8 +326,6 @@ export function StockTransfer() {
       });
 
       setSuccessMsg("Transfer cancelled and items restored back to source branch inventory.");
-      fetchTransfers();
-      fetchSourceInventory();
     } catch (err: any) {
       console.error(err);
       setErrorMsg(err.message || "Failed to cancel transfer.");
@@ -534,11 +530,6 @@ export function StockTransfer() {
 
       setSuccessMsg(`Stock transferred successfully! Stock is OUT from ${srcBranchName}. ${destBranchName} can now receive and enter it into their inventory.`);
       setTransferList({});
-      
-      // Re-fetch source inventory & transfers
-      fetchSourceInventory();
-      fetchTransfers();
-
     } catch (err: any) {
       console.error(err);
       setErrorMsg(err.message || "Transfer failed. Please check stock and try again.");

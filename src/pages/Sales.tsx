@@ -2,9 +2,9 @@ import React, { useState, useEffect, Fragment } from 'react';
 import { useBranch } from '../context/BranchContext';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
-import { collection, query, where, onSnapshot, getDocsFromCache, addDoc, Timestamp, doc, deleteDoc, getDocs, setDoc, updateDoc, getDoc, runTransaction, writeBatch, orderBy, limit } from '../lib/customFirestore';
-import { db, safeGetDocs, safeCollectionSnapshot } from '../lib/firebase';
-import { Plus, BarChart3, Receipt, Printer, X, Trash2, Search, User, Package, ChevronDown, Edit, RotateCcw, Lock, Check } from 'lucide-react';
+import { collection, query, where, onSnapshot, getDocsFromCache, addDoc, Timestamp, doc, deleteDoc, getDocs, setDoc, updateDoc, getDoc, runTransaction, writeBatch, orderBy, limit, updateDocInLocalCache } from '../lib/customFirestore';
+import { db, safeGetDocs, safeCollectionSnapshot, safeDocSnapshot } from '../lib/firebase';
+import { Plus, BarChart3, Receipt, Printer, X, Trash2, Search, User, Package, ChevronDown, Edit, RotateCcw, Lock, Check, TrendingDown } from 'lucide-react';
 import { printInvoice } from '../lib/print';
 import { BarChart, Bar, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts';
 import { format, startOfWeek, parseISO, isWithinInterval, startOfDay, endOfDay, subDays, isValid } from 'date-fns';
@@ -70,9 +70,13 @@ export function Sales() {
       }
 
       // 2. Check if it's an item
-      const item = inventory.find(i => i.sku === barcode || i.id === barcode);
+      const normalizedBarcode = barcode.trim().toLowerCase();
+      const item = inventory.find(
+        i => (i.sku || '').trim().toLowerCase() === normalizedBarcode || (i.id || '').trim().toLowerCase() === normalizedBarcode
+      );
       if (item) {
         if (!showAdd) {
+           setTransactionDate(format(new Date(), "yyyy-MM-dd'T'HH:mm"));
            setShowAdd(true);
         }
         if (transactionType === 'Return' && hasReturn) {
@@ -104,9 +108,35 @@ export function Sales() {
   const [customers, setCustomers] = useState<{id: string, name: string, phone?: string, city?: string}[]>([]);
 
   // Invoices logic
-  const [filterType, setFilterType] = useState<'All' | 'In-Store' | 'Online'>(isOnlineOnlyUser ? 'Online' : 'All');
+  const [filterType, setFilterType] = useState<'All' | 'In-Store' | 'Online' | 'Loss'>(isOnlineOnlyUser ? 'Online' : 'All');
   const [invoiceStartDate, setInvoiceStartDate] = useState(format(startOfDay(new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)), 'yyyy-MM-dd'));
   const [invoiceEndDate, setInvoiceEndDate] = useState(format(endOfDay(new Date()), 'yyyy-MM-dd'));
+  const salesTodayRef = React.useRef(format(endOfDay(new Date()), 'yyyy-MM-dd'));
+
+  useEffect(() => {
+    const syncTodayDates = () => {
+      const currentToday = format(endOfDay(new Date()), 'yyyy-MM-dd');
+      if (currentToday !== salesTodayRef.current) {
+        const prevToday = salesTodayRef.current;
+        salesTodayRef.current = currentToday;
+        setInvoiceEndDate((prev) => (prev === prevToday ? currentToday : prev));
+        setEndDate((prev) => (prev === prevToday ? currentToday : prev));
+      }
+    };
+    const timer = setInterval(syncTodayDates, 60_000);
+    const onResume = () => {
+      if (typeof document === 'undefined' || !document.hidden) syncTodayDates();
+    };
+    window.addEventListener('focus', onResume);
+    window.addEventListener('pageshow', onResume);
+    document.addEventListener('visibilitychange', onResume);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', onResume);
+      window.removeEventListener('pageshow', onResume);
+      document.removeEventListener('visibilitychange', onResume);
+    };
+  }, []);
   const [editSaleId, setEditSaleId] = useState<string | null>(null);
   const [manualInvoiceNo, setManualInvoiceNo] = useState('');
   const [predictedInvoiceNo, setPredictedInvoiceNo] = useState('');
@@ -168,6 +198,9 @@ export function Sales() {
   const [showItemDropdown, setShowItemDropdown] = useState(false);
   const [customerSearchQuery, setCustomerSearchQuery] = useState('');
   const [showCustomerDropdown, setShowCustomerDropdown] = useState(false);
+  const [selectedCustomerIndex, setSelectedCustomerIndex] = useState(0);
+  const [selectedSearchItemIndex, setSelectedSearchItemIndex] = useState(0);
+  const [selectedReturnSearchIndex, setSelectedReturnSearchIndex] = useState(0);
   const [billSearchQuery, setBillSearchQuery] = useState('');
 
   const [selectedItemIdForAdd, setSelectedItemIdForAdd] = useState<string>('');
@@ -424,34 +457,36 @@ export function Sales() {
       const monthLetter = monthsLetters[d.getMonth()];
       const prefix = `${branchCode}-${monthLetter}${year}-`;
 
-      let isMounted = true;
-      const fetchNextInvoice = async () => {
-        try {
-          const res = await apiFetch(`/api/db/next-invoice?branchId=${encodeURIComponent(branchToUse)}&prefix=${encodeURIComponent(prefix)}`);
-          if (isMounted && res && res.data && res.data.invoiceNo) {
-            setPredictedInvoiceNo(res.data.invoiceNo);
-            setManualInvoiceNo(res.data.invoiceNo);
-          }
-        } catch (err) {
-          console.warn("Failed to fetch authoritative next invoice preview:", err);
+      let maxSaleSeq = 0;
+      for (const s of sales) {
+        if ((s.branchId || 'main') === branchToUse && s.invoiceNo && s.invoiceNo.startsWith(prefix)) {
+          const parts = s.invoiceNo.split('-');
+          const seq = parseInt(parts[parts.length - 1], 10);
+          if (!isNaN(seq) && seq > maxSaleSeq) maxSaleSeq = seq;
         }
+      }
+
+      const updatePreviewFromCounterData = (cData: any) => {
+        let counterSeq = 0;
+        if (cData && (cData.prefix === prefix || !cData.prefix)) {
+          counterSeq = Number(cData.lastSeq) || 0;
+        }
+        const nextSeq = Math.max(maxSaleSeq, counterSeq) + 1;
+        const predicted = `${prefix}${nextSeq}`;
+        setPredictedInvoiceNo(predicted);
+        setManualInvoiceNo(predicted);
       };
 
-      fetchNextInvoice();
-
-      const counterRef = doc(db, 'counters', `invoice_${branchToUse}`);
-      const unsubscribe = onSnapshot(counterRef, () => {
-        if (isMounted) {
-          fetchNextInvoice();
-        }
+      // Subscribe live to the branch invoice counter so multi-terminal billing keeps next invoice # updated
+      const unsubCounter = safeDocSnapshot(doc(db, 'counters', `invoice_${branchToUse}`), (counterSnap) => {
+        updatePreviewFromCounterData(counterSnap.exists() ? counterSnap.data() : null);
       });
 
       return () => {
-        isMounted = false;
-        unsubscribe();
+        unsubCounter();
       };
     }
-  }, [showAdd, editSaleId, activeBranchId, targetBranchId, branches, transactionDate]);
+  }, [showAdd, editSaleId, activeBranchId, targetBranchId, branches, transactionDate, sales]);
 
   // Reports logic
   const [startDate, setStartDate] = useState(format(subDays(new Date(), 30), 'yyyy-MM-dd'));
@@ -460,7 +495,6 @@ export function Sales() {
 
   useEffect(() => {
     if (!activeBranchId) return;
-    setSales([]);
 
     let q: any = collection(db, 'sales');
     let invQ: any = collection(db, 'inventory');
@@ -539,6 +573,7 @@ export function Sales() {
       if (e.key === 'F1') {
         e.preventDefault();
         if (!showAdd) {
+          setTransactionDate(format(new Date(), "yyyy-MM-dd'T'HH:mm"));
           setShowAdd(true);
         }
       }
@@ -608,7 +643,8 @@ export function Sales() {
       return;
     }
 
-    setSelectedItems([...selectedItems, { id: item.id, name: item.name, sku: item.sku, qty, price: item.price, cost: item.cost || 0 }]);
+    const resolvedCost = item.cost !== undefined && item.cost !== null && item.cost > 0 ? item.cost : (inventory.find(i => i.id === item.id)?.cost || 0);
+    setSelectedItems([...selectedItems, { id: item.id, name: item.name, sku: item.sku, qty, price: item.price, cost: resolvedCost }]);
     setItemSearchQuery('');
     setShowItemDropdown(false);
   };
@@ -862,7 +898,7 @@ export function Sales() {
     let allocatedNextSeq: number | null = null;
     let allocatedInvoiceNo: string | null = null;
 
-    if (isAutoInvoice) {
+    if (isAutoInvoice && (typeof navigator === 'undefined' || navigator.onLine)) {
        try {
          const res = await apiFetch('/api/db/allocate-invoice', {
             method: 'POST',
@@ -872,6 +908,16 @@ export function Sales() {
          if (res && res.data && res.data.nextSeq) {
             allocatedNextSeq = res.data.nextSeq;
             allocatedInvoiceNo = res.data.invoiceNo || `${currentPrefix}${allocatedNextSeq}`;
+            updateDocInLocalCache(
+              'counters',
+              `invoice_${branchToUseForInvoice}`,
+              {
+                prefix: currentPrefix,
+                lastSeq: allocatedNextSeq,
+              },
+              true,
+              typeof res.data.syncVersion === 'number' ? res.data.syncVersion : undefined
+            );
          }
        } catch (err) {
          console.warn("Failed to atomically allocate invoice, falling back to local sequence", err);
@@ -996,12 +1042,19 @@ export function Sales() {
           if (isAutoInvoice) {
             if (allocatedNextSeq !== null && allocatedInvoiceNo) {
               invoiceNoRef = allocatedInvoiceNo;
-              // counter was already updated securely via backend allocation endpoint
             } else {
               const counterRef = doc(db, 'counters', `invoice_${branchToUseForInvoice}`);
               const counterSnap = await transaction.get(counterRef);
-              const currentCounterSeq = counterSnap.exists() ? (counterSnap.data().lastSeq || 0) : 0;
-              const nextSeq = currentCounterSeq + 1;
+              const currentCounterSeq = counterSnap.exists() ? (Number(counterSnap.data().lastSeq) || 0) : 0;
+              let maxLocalSaleSeq = 0;
+              for (const s of sales) {
+                if ((s.branchId || 'main') === branchToUseForInvoice && s.invoiceNo && s.invoiceNo.startsWith(currentPrefix)) {
+                  const parts = s.invoiceNo.split('-');
+                  const seq = parseInt(parts[parts.length - 1], 10);
+                  if (!isNaN(seq) && seq > maxLocalSaleSeq) maxLocalSaleSeq = seq;
+                }
+              }
+              const nextSeq = Math.max(currentCounterSeq, maxLocalSaleSeq) + 1;
               invoiceNoRef = `${currentPrefix}${nextSeq}`;
               transaction.set(counterRef, { prefix: currentPrefix, lastSeq: nextSeq }, { merge: true });
             }
@@ -1114,13 +1167,14 @@ export function Sales() {
                   amount: onlineReceived,
                   ownerName: 'Manzoor Ahmed (Owner)',
                   handledBy: salesmanId ? salesmen.find(s => s.id === salesmanId)?.name || 'Cashier' : 'Cashier',
-                  category: 'Online Received',
+                  category: saleType === 'Online' ? 'Online Received' : 'Sale Payment',
                   accountHead: normHead,
                   paymentMode: normHead,
                   description: `Split Sale #${invoiceNoRef} (${normHead} into Owner Account) - Customer: ${actualCustomerName || 'Walk-in'}${descSuffix}`,
                   voucherNo: invoiceNoRef,
                   saleInvoiceId: finalSaleId,
                   saleInvoiceNo: invoiceNoRef,
+                  saleType: saleType || 'In-Store',
                   tenantId: user?.tenantId || user?.uid,
                   createdAt: Timestamp.now()
                 });
@@ -1155,7 +1209,6 @@ export function Sales() {
 
              if (isOwnerPayment && transactionType === 'Sale') {
                const normHead = getNormalizedAccountHead(actualAccountName || paymentAccount, actualPaymentMethod);
-               const isCashPayment = actualPaymentMethod === 'Cash' || normHead === 'Cash by Hand';
                const ownerLedgerRef = doc(collection(db, 'ledger'));
                transaction.set(ownerLedgerRef, {
                  branchId: branchToUse,
@@ -1178,13 +1231,14 @@ export function Sales() {
                  amount: initialPaymentAmount,
                  ownerName: 'Manzoor Ahmed (Owner)',
                  handledBy: salesmanId ? salesmen.find(s => s.id === salesmanId)?.name || 'Cashier' : 'Cashier',
-                 category: isCashPayment ? 'Sale Payment' : 'Online Received',
+                 category: saleType === 'Online' ? 'Online Received' : 'Sale Payment',
                  accountHead: normHead,
                  paymentMode: normHead,
                  description: `Sale #${invoiceNoRef} (${normHead} directly into Owner Account) - Customer: ${actualCustomerName || 'Walk-in'}${descSuffix}`,
                  voucherNo: invoiceNoRef,
                  saleInvoiceId: finalSaleId,
                  saleInvoiceNo: invoiceNoRef,
+                 saleType: saleType || 'In-Store',
                  tenantId: user?.tenantId || user?.uid,
                  createdAt: Timestamp.now()
                });
@@ -1596,29 +1650,33 @@ export function Sales() {
                 return;
               }
               if (e.key === 'Tab') {
+                const activeEl = document.activeElement as HTMLElement | null;
+                // Allow dedicated onKeyDown handlers to handle Tab navigation smoothly
+                if (
+                  activeEl?.id === 'item-search-input' ||
+                  activeEl?.id === 'return-item-search-input' ||
+                  activeEl?.id === 'customer-search-input' ||
+                  activeEl?.getAttribute('data-item-field') === 'qty' ||
+                  activeEl?.getAttribute('data-item-field') === 'price' ||
+                  activeEl?.getAttribute('data-return-item-field') === 'qty' ||
+                  activeEl?.getAttribute('data-return-item-field') === 'price'
+                ) {
+                  return;
+                }
+
                 // Close any open dropdowns so Tab moves cleanly to the next input box
                 if (showCustomerDropdown) setShowCustomerDropdown(false);
                 if (showItemDropdown) setShowItemDropdown(false);
                 if (showReturnItemDropdown) setShowReturnItemDropdown(false);
 
-                const activeEl = document.activeElement as HTMLElement | null;
-                if (activeEl && activeEl.id === 'item-search-input' && itemSearchQuery.trim()) {
-                  const branchInv = inventory.filter(i => i.branchId === (activeBranchId || targetBranchId));
-                  const exactMatch = branchInv.find(
-                    i => i.sku?.toLowerCase() === itemSearchQuery.trim().toLowerCase() || i.id === itemSearchQuery.trim()
-                  );
-                  if (exactMatch) {
-                    handleAddSpecificItem(exactMatch, 1);
-                    setItemSearchQuery('');
-                  }
-                }
-
-                const formEl = e.currentTarget;
-                const focusableBoxes = Array.from(
-                  formEl.querySelectorAll<HTMLElement>(
-                    'input:not([type="hidden"]):not([type="checkbox"]):not([disabled]):not([readonly]), select:not([disabled]), textarea:not([disabled]), button[data-bill-submit="true"]'
-                  )
-                ).filter(el => el.offsetParent !== null && el.tabIndex !== -1);
+                const formEl = e.currentTarget as HTMLElement;
+                const focusableBoxes = (
+                  Array.from(
+                    formEl.querySelectorAll(
+                      'input:not([type="hidden"]):not([type="checkbox"]):not([disabled]):not([readonly]), select:not([disabled]), textarea:not([disabled]), button[data-bill-submit="true"]'
+                    )
+                  ) as HTMLElement[]
+                ).filter((el: HTMLElement) => el.offsetParent !== null && el.tabIndex !== -1);
 
                 if (focusableBoxes.length > 0 && activeEl) {
                   const currentIndex = focusableBoxes.indexOf(activeEl);
@@ -2050,14 +2108,61 @@ export function Sales() {
                       <User className={`w-4 h-4 mr-2 ${selectedCustomerId ? 'text-emerald-600' : 'text-slate-400'}`} />
                       <input 
                         type="text" 
+                        id="customer-search-input"
                         placeholder={selectedCustomerId ? (customers.find(c => c.id === selectedCustomerId)?.name || 'Selected Customer') : 'Search customer by name...'} 
                         value={customerSearchQuery}
                         onChange={e => {
                           setCustomerSearchQuery(e.target.value);
                           setShowCustomerDropdown(true);
+                          setSelectedCustomerIndex(0);
                           if (selectedCustomerId) { 
                             setSelectedCustomerId(''); 
                             setCustomerName(e.target.value);
+                          }
+                        }}
+                        onKeyDown={e => {
+                          const matched = customers.filter(c => 
+                            c.name.toLowerCase().includes(customerSearchQuery.toLowerCase()) || 
+                            (c.phone || '').includes(customerSearchQuery) ||
+                            (c.city || '').toLowerCase().includes(customerSearchQuery.toLowerCase())
+                          );
+
+                          if (e.key === 'ArrowDown') {
+                            e.preventDefault();
+                            setShowCustomerDropdown(true);
+                            setSelectedCustomerIndex(prev => Math.min(prev + 1, Math.max(0, matched.length - 1)));
+                            return;
+                          }
+                          if (e.key === 'ArrowUp') {
+                            e.preventDefault();
+                            setSelectedCustomerIndex(prev => Math.max(prev - 1, 0));
+                            return;
+                          }
+
+                          if ((e.key === 'Enter' || e.key === 'Tab') && customerSearchQuery.trim()) {
+                            if (matched.length > 0) {
+                              e.preventDefault();
+                              const cust = matched[selectedCustomerIndex] || matched[0];
+                              setSelectedCustomerId(cust.id);
+                              setCustomerName(cust.name);
+                              setCustomerPhone(cust.phone || '');
+                              setCustomerCity(cust.city || '');
+                              setCustomerSearchQuery('');
+                              setShowCustomerDropdown(false);
+                              // Seamlessly jump to item search input
+                              setTimeout(() => {
+                                const itemInput = document.getElementById('item-search-input');
+                                if (itemInput) {
+                                  itemInput.focus();
+                                  try { (itemInput as HTMLInputElement).select(); } catch {}
+                                }
+                              }, 50);
+                              return;
+                            }
+                          }
+
+                          if (e.key === 'Tab') {
+                            setShowCustomerDropdown(false);
                           }
                         }}
                         className="bg-transparent border-none p-0 focus:ring-0 text-sm w-full outline-none"
@@ -2145,10 +2250,14 @@ export function Sales() {
                               <span className="text-[10px] bg-emerald-600 text-white px-1.5 py-0.5 rounded">Quick Add</span>
                             </button>
                           )}
-                          {customers.filter(c => c.name.toLowerCase().includes(customerSearchQuery.toLowerCase()) || (c.phone || '').includes(customerSearchQuery)).map(c => (
+                          {customers.filter(c => c.name.toLowerCase().includes(customerSearchQuery.toLowerCase()) || (c.phone || '').includes(customerSearchQuery)).map((c, idx) => (
                             <div
                               key={c.id}
-                              className="w-full flex items-center justify-between px-3 py-2 text-sm text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/50 border-b border-slate-50 dark:border-slate-800/30 group"
+                              className={`w-full flex items-center justify-between px-3 py-2 text-sm border-b border-slate-50 dark:border-slate-800/30 group transition ${
+                                idx === selectedCustomerIndex
+                                  ? 'bg-sky-50 dark:bg-sky-950/60 font-semibold text-sky-800 dark:text-sky-200'
+                                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                              }`}
                             >
                               <button
                                 type="button"
@@ -2159,9 +2268,17 @@ export function Sales() {
                                   setCustomerCity(c.city || '');
                                   setCustomerSearchQuery('');
                                   setShowCustomerDropdown(false);
+                                  setTimeout(() => {
+                                    const itemInput = document.getElementById('item-search-input');
+                                    if (itemInput) {
+                                      itemInput.focus();
+                                      try { (itemInput as HTMLInputElement).select(); } catch {}
+                                    }
+                                  }, 50);
                                 }}
-                                className="flex-1 text-left cursor-pointer"
+                                className="flex-1 text-left cursor-pointer flex items-center gap-1.5"
                               >
+                                {idx === selectedCustomerIndex && <span className="text-sky-500 text-xs">▶</span>}
                                 <span className="font-semibold text-slate-800 dark:text-slate-100">{c.name}</span>
                                 {c.phone && <span className="ml-2 text-xs font-mono text-slate-400">{c.phone}</span>}
                                 {c.city && <span className="ml-1 text-xs text-slate-400">({c.city})</span>}
@@ -2383,10 +2500,21 @@ export function Sales() {
                       <label className="block text-[10px] uppercase tracking-widest text-slate-500 dark:text-slate-400 mb-1">Discount (PKR)</label>
                       <input 
                         type="number" 
-                        min="0"
+                        min="0" 
+                        id="sale-discount-input"
                         placeholder="0.00"
                         value={discountAmount} 
                         onChange={e => setDiscountAmount(e.target.value === '' ? '' : Number(e.target.value))} 
+                        onKeyDown={e => {
+                          if (e.key === 'Enter' || (e.key === 'Tab' && !e.shiftKey)) {
+                            const recvInput = document.getElementById('received-amount-input') || document.getElementById('split-cash-input');
+                            if (recvInput) {
+                              e.preventDefault();
+                              recvInput.focus();
+                              try { (recvInput as HTMLInputElement).select(); } catch {}
+                            }
+                          }
+                        }}
                         className="w-full rounded-md border border-slate-300 dark:border-slate-600 px-3 py-2 bg-slate-50 dark:bg-slate-800/50 focus:bg-white text-sm" 
                       />
                     </div>
@@ -2400,10 +2528,21 @@ export function Sales() {
                     <label className="block text-[10px] uppercase tracking-widest text-slate-500 dark:text-slate-400 mb-1">Discount (PKR)</label>
                     <input 
                       type="number" 
-                      min="0"
+                      min="0" 
+                      id="sale-discount-input-online"
                       placeholder="0.00"
                       value={discountAmount} 
                       onChange={e => setDiscountAmount(e.target.value === '' ? '' : Number(e.target.value))} 
+                      onKeyDown={e => {
+                        if (e.key === 'Enter' || (e.key === 'Tab' && !e.shiftKey)) {
+                          const itemInp = document.getElementById('item-search-input');
+                          if (itemInp) {
+                            e.preventDefault();
+                            itemInp.focus();
+                            try { (itemInp as HTMLInputElement).select(); } catch {}
+                          }
+                        }
+                      }}
                       className="w-full rounded-md border border-slate-300 dark:border-slate-600 px-3 py-2 bg-slate-50 dark:bg-slate-800/50 focus:bg-white text-sm" 
                     />
                   </div>
@@ -2424,28 +2563,123 @@ export function Sales() {
                       <label className="block text-[10px] uppercase tracking-widest text-slate-500 dark:text-slate-400 mb-1">Scan / Search Sale Item</label>
                       <div 
                         className="w-full rounded-md border border-slate-300 dark:border-slate-600 px-3 py-2 bg-slate-50 dark:bg-slate-800/50 focus-within:bg-white focus-within:ring-1 focus-within:ring-emerald-500 flex items-center cursor-pointer"
-                        onClick={() => setShowItemDropdown(true)}
+                        onClick={() => {
+                          setShowItemDropdown(true);
+                          const inp = document.getElementById('item-search-input');
+                          if (inp) inp.focus();
+                        }}
                       >
-                        <Package className="w-4 h-4 text-slate-400 mr-2" />
+                        <Package className="w-4 h-4 text-slate-400 mr-2 shrink-0" />
                         <input 
                           type="text" 
                           placeholder="Scan barcode or search product..." 
                           id="item-search-input"
+                          autoComplete="off"
                           value={itemSearchQuery}
                           onChange={e => {
                             setItemSearchQuery(e.target.value);
                             setShowItemDropdown(true);
+                            setSelectedSearchItemIndex(0);
                             if (selectedItemIdForAdd) setSelectedItemIdForAdd('');
                           }}
                           onKeyDown={e => {
-                            if (e.key === 'Enter' && itemSearchQuery.trim()) {
-                              const branchInv = inventory.filter(i => i.branchId === (activeBranchId || targetBranchId));
-                              const exactMatch = branchInv.find(i => i.sku?.toLowerCase() === itemSearchQuery.trim().toLowerCase() || i.sku === itemSearchQuery.trim());
-                              if (exactMatch) {
+                            const branchInv = inventory.filter(i => i.branchId === (activeBranchId || targetBranchId));
+                            const filtered = branchInv.filter(i => 
+                              i.name.toLowerCase().includes(itemSearchQuery.toLowerCase()) || 
+                              (i.sku || '').toLowerCase().includes(itemSearchQuery.toLowerCase()) ||
+                              i.id === itemSearchQuery.trim()
+                            );
+
+                            if (e.key === 'ArrowDown') {
+                              e.preventDefault();
+                              setShowItemDropdown(true);
+                              setSelectedSearchItemIndex(prev => Math.min(prev + 1, Math.max(0, filtered.length - 1)));
+                              return;
+                            }
+                            if (e.key === 'ArrowUp') {
+                              e.preventDefault();
+                              setSelectedSearchItemIndex(prev => Math.max(prev - 1, 0));
+                              return;
+                            }
+
+                            if (e.key === 'Enter') {
+                              if (itemSearchQuery.trim()) {
                                 e.preventDefault();
-                                handleAddSpecificItem(exactMatch, 1);
-                                setItemSearchQuery('');
-                                setShowItemDropdown(false);
+                                const exactMatch = filtered.find(
+                                  i => i.sku?.toLowerCase() === itemSearchQuery.trim().toLowerCase() || 
+                                       i.sku === itemSearchQuery.trim() ||
+                                       i.id === itemSearchQuery.trim() ||
+                                       i.name.toLowerCase() === itemSearchQuery.trim().toLowerCase()
+                                );
+                                const itemToPick = exactMatch || filtered[selectedSearchItemIndex] || filtered[0];
+                                if (itemToPick) {
+                                  handleAddSpecificItem(itemToPick, 1);
+                                  setItemSearchQuery('');
+                                  setShowItemDropdown(false);
+                                  setSelectedSearchItemIndex(0);
+                                  setTimeout(() => {
+                                    const inp = document.getElementById('item-search-input');
+                                    if (inp) {
+                                      inp.focus();
+                                      try { (inp as HTMLInputElement).select(); } catch {}
+                                    }
+                                  }, 40);
+                                }
+                                return;
+                              } else {
+                                if (selectedItems.length > 0) {
+                                  e.preventDefault();
+                                  const recvInput = document.getElementById('received-amount-input') || document.getElementById('split-cash-input');
+                                  if (recvInput) {
+                                    recvInput.focus();
+                                    try { (recvInput as HTMLInputElement).select(); } catch {}
+                                  } else {
+                                    handleCheckout();
+                                  }
+                                  return;
+                                }
+                              }
+                            }
+
+                            if (e.key === 'Tab') {
+                              if (itemSearchQuery.trim()) {
+                                e.preventDefault();
+                                const exactMatch = filtered.find(
+                                  i => i.sku?.toLowerCase() === itemSearchQuery.trim().toLowerCase() || 
+                                       i.sku === itemSearchQuery.trim() ||
+                                       i.id === itemSearchQuery.trim() ||
+                                       i.name.toLowerCase() === itemSearchQuery.trim().toLowerCase()
+                                );
+                                const itemToPick = exactMatch || filtered[selectedSearchItemIndex] || filtered[0];
+                                if (itemToPick) {
+                                  handleAddSpecificItem(itemToPick, 1);
+                                  setItemSearchQuery('');
+                                  setShowItemDropdown(false);
+                                  setSelectedSearchItemIndex(0);
+                                  // Tab moves focus straight to newly added item's QTY box
+                                  setTimeout(() => {
+                                    const allQtyInputs = document.querySelectorAll('input[data-item-field="qty"]');
+                                    if (allQtyInputs.length > 0) {
+                                      const targetQty = allQtyInputs[allQtyInputs.length - 1] as HTMLInputElement;
+                                      targetQty.focus();
+                                      try { targetQty.select(); } catch {}
+                                    }
+                                  }, 60);
+                                }
+                                return;
+                              } else {
+                                if (!e.shiftKey) {
+                                  e.preventDefault();
+                                  setShowItemDropdown(false);
+                                  const discountInput = document.getElementById('sale-discount-input');
+                                  const recvInput = document.getElementById('received-amount-input') || document.getElementById('split-cash-input');
+                                  const target = discountInput || recvInput;
+                                  if (target) {
+                                    target.focus();
+                                    try { (target as HTMLInputElement).select(); } catch {}
+                                  }
+                                  return;
+                                }
                               }
                             }
                           }}
@@ -2466,7 +2700,7 @@ export function Sales() {
                             {inventory.filter(i => i.branchId === (activeBranchId || targetBranchId)).filter(i => i.name.toLowerCase().includes(itemSearchQuery.toLowerCase()) || (i.sku || '').toLowerCase().includes(itemSearchQuery.toLowerCase())).length === 0 ? (
                                <div className="px-4 py-3 text-sm text-slate-500 dark:text-slate-400 text-center">No items found</div>
                             ) : (
-                              inventory.filter(i => i.branchId === (activeBranchId || targetBranchId)).filter(i => i.name.toLowerCase().includes(itemSearchQuery.toLowerCase()) || (i.sku || '').toLowerCase().includes(itemSearchQuery.toLowerCase())).map(i => (
+                              inventory.filter(i => i.branchId === (activeBranchId || targetBranchId)).filter(i => i.name.toLowerCase().includes(itemSearchQuery.toLowerCase()) || (i.sku || '').toLowerCase().includes(itemSearchQuery.toLowerCase())).map((i, idx) => (
                                 <button
                                   key={i.id}
                                   type="button"
@@ -2474,11 +2708,25 @@ export function Sales() {
                                     handleAddSpecificItem(i, 1);
                                     setItemSearchQuery('');
                                     setShowItemDropdown(false);
+                                    setTimeout(() => {
+                                      const inp = document.getElementById('item-search-input');
+                                      if (inp) {
+                                        inp.focus();
+                                        try { (inp as HTMLInputElement).select(); } catch {}
+                                      }
+                                    }, 40);
                                   }}
-                                  className="w-full flex justify-between items-center px-4 py-3 text-sm hover:bg-slate-50 dark:hover:bg-slate-800/50 border-b border-slate-100 dark:border-slate-800/50 last:border-0"
+                                  className={`w-full flex justify-between items-center px-4 py-3 text-sm border-b border-slate-100 dark:border-slate-800/50 last:border-0 transition text-left cursor-pointer ${
+                                    idx === selectedSearchItemIndex
+                                      ? 'bg-sky-50 dark:bg-sky-950/70 border-l-4 border-l-sky-500 font-semibold text-sky-800 dark:text-sky-200'
+                                      : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                                  }`}
                                 >
                                   <div className="text-left">
-                                    <div className="font-medium text-slate-800 dark:text-slate-100">{i.name}</div>
+                                    <div className="font-medium text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                                      {idx === selectedSearchItemIndex && <span className="text-sky-500 text-xs">▶</span>}
+                                      <span>{i.name}</span>
+                                    </div>
                                     {i.sku && <div className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-0.5">{i.sku}</div>}
                                   </div>
                                   <div className="text-right">
@@ -2508,6 +2756,9 @@ export function Sales() {
                                 <input 
                                   type="number" 
                                   min="1" 
+                                  id={`item-qty-${idx}`}
+                                  data-item-idx={idx}
+                                  data-item-field="qty"
                                   value={item.qty} 
                                   onChange={(e) => {
                                     const val = Number(e.target.value);
@@ -2517,19 +2768,59 @@ export function Sales() {
                                       setSelectedItems(updatedItems);
                                     }
                                   }}
-                                  className="w-16 px-1 py-0.5 text-center border border-slate-300 dark:border-slate-600 rounded-md text-sm"
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Tab' && !e.shiftKey) {
+                                      e.preventDefault();
+                                      const priceInput = document.getElementById(`item-price-${idx}`);
+                                      if (priceInput) {
+                                        priceInput.focus();
+                                        try { (priceInput as HTMLInputElement).select(); } catch {}
+                                      }
+                                    } else if (e.key === 'Tab' && e.shiftKey) {
+                                      e.preventDefault();
+                                      const searchInput = document.getElementById('item-search-input');
+                                      if (searchInput) {
+                                        searchInput.focus();
+                                        try { (searchInput as HTMLInputElement).select(); } catch {}
+                                      }
+                                    } else if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      const searchInput = document.getElementById('item-search-input');
+                                      if (searchInput) {
+                                        searchInput.focus();
+                                        try { (searchInput as HTMLInputElement).select(); } catch {}
+                                      }
+                                    }
+                                  }}
+                                  className="w-16 px-1 py-0.5 text-center border border-slate-300 dark:border-slate-600 rounded-md text-sm font-bold bg-white dark:bg-slate-800"
                                 />
                                 <span>× {item.name}</span>
                               </div>
                               <div className="flex items-center gap-2 mt-0.5">
                                 {item.sku && <span className="text-[10px] text-slate-400">{item.sku}</span>}
-                                <span className="text-[10px] text-slate-500 dark:text-slate-400">Cost Rate: PKR {(item.cost || 0).toLocaleString()}</span>
+                                {(() => {
+                                  const cRate = item.cost !== undefined && item.cost !== null && item.cost > 0 ? item.cost : (inventory.find(i => i.id === item.id)?.cost || 0);
+                                  const isBelow = Number(item.price) < Number(cRate);
+                                  return (
+                                    <>
+                                      <span className="text-[10px] text-slate-500 dark:text-slate-400">Cost Rate: PKR {cRate.toLocaleString()}</span>
+                                      {isBelow && (
+                                        <span className="text-[10px] font-bold text-rose-600 bg-rose-100 dark:bg-rose-950 px-1.5 py-0.5 rounded">
+                                          ⚠️ Below Cost (Loss: -PKR {((cRate - item.price) * item.qty).toFixed(0)})
+                                        </span>
+                                      )}
+                                    </>
+                                  );
+                                })()}
                               </div>
                             </div>
                             <div className="flex items-center space-x-2 mt-2 sm:mt-0">
                               <span className="text-slate-400 text-xs">Rate:</span>
                               <input 
                                 type="number" 
+                                id={`item-price-${idx}`}
+                                data-item-idx={idx}
+                                data-item-field="price"
                                 value={item.price} 
                                 onChange={(e) => {
                                   const newPrice = Number(e.target.value);
@@ -2537,7 +2828,32 @@ export function Sales() {
                                   updatedItems[idx].price = newPrice;
                                   setSelectedItems(updatedItems);
                                 }}
-                                className="w-24 px-2 py-1 text-right border border-slate-300 dark:border-slate-600 rounded-md focus:border-emerald-500 focus:ring-emerald-500 focus:outline-none text-sm"
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Tab' && !e.shiftKey) {
+                                    e.preventDefault();
+                                    // Move directly to NEXT SEARCH ITEM!
+                                    const searchInput = document.getElementById('item-search-input');
+                                    if (searchInput) {
+                                      searchInput.focus();
+                                      try { (searchInput as HTMLInputElement).select(); } catch {}
+                                    }
+                                  } else if (e.key === 'Tab' && e.shiftKey) {
+                                    e.preventDefault();
+                                    const qtyInput = document.getElementById(`item-qty-${idx}`);
+                                    if (qtyInput) {
+                                      qtyInput.focus();
+                                      try { (qtyInput as HTMLInputElement).select(); } catch {}
+                                    }
+                                  } else if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    const searchInput = document.getElementById('item-search-input');
+                                    if (searchInput) {
+                                      searchInput.focus();
+                                      try { (searchInput as HTMLInputElement).select(); } catch {}
+                                    }
+                                  }
+                                }}
+                                className="w-24 px-2 py-1 text-right border border-slate-300 dark:border-slate-600 rounded-md focus:border-emerald-500 focus:ring-emerald-500 focus:outline-none text-sm font-bold bg-white dark:bg-slate-800"
                               />
                               <span className="w-28 text-right font-bold text-slate-900 dark:text-slate-50 border-l border-slate-200 dark:border-slate-700 pl-2">PKR {((item.qty || 0) * (item.price || 0)).toFixed(2)}</span>
                               <button type="button" onClick={() => setSelectedItems(selectedItems.filter((_, i) => i !== idx))} className="text-red-400 hover:text-red-600 ml-1 font-bold text-lg leading-none shrink-0" title="Remove item">×</button>
@@ -2545,15 +2861,33 @@ export function Sales() {
                           </li>
                         ))}
                       </ul>
-                      <div className="flex justify-between items-center border-t border-slate-200 dark:border-slate-700 pt-2 mt-2 text-sm font-semibold text-slate-700 dark:text-slate-300">
-                        <div className="flex items-center gap-2">
-                          <span>Sale Items Subtotal:</span>
-                          <span className="bg-sky-100 dark:bg-sky-900/60 text-sky-800 dark:text-sky-200 text-xs px-2 py-0.5 rounded font-bold">
-                            Total: {selectedItems.reduce((sum, item) => sum + (Number(item.qty) || 0), 0)} Suits (سوٹ)
-                          </span>
-                        </div>
-                        <span className="font-mono text-emerald-600 dark:text-emerald-400 font-bold">PKR {selectedItems.reduce((sum, item) => sum + (item.qty * item.price), 0).toFixed(2)}</span>
-                      </div>
+                      {(() => {
+                        const totalCostVal = selectedItems.reduce((sum, item) => {
+                          const c = item.cost !== undefined && item.cost !== null && item.cost > 0 ? item.cost : (inventory.find(i => i.id === item.id)?.cost || 0);
+                          return sum + (Number(c) * Number(item.qty || 0));
+                        }, 0);
+                        const totalSaleVal = selectedItems.reduce((sum, item) => sum + (Number(item.qty || 0) * Number(item.price || 0)), 0);
+                        const netBillSaleVal = totalSaleVal - (Number(discountAmount) || 0);
+                        const isBillInLoss = netBillSaleVal < totalCostVal;
+                        const billLossVal = totalCostVal - netBillSaleVal;
+
+                        return (
+                          <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center border-t border-slate-200 dark:border-slate-700 pt-2 mt-2 text-sm font-semibold text-slate-700 dark:text-slate-300 gap-2">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span>Sale Items Subtotal:</span>
+                              <span className="bg-sky-100 dark:bg-sky-900/60 text-sky-800 dark:text-sky-200 text-xs px-2 py-0.5 rounded font-bold">
+                                Total: {selectedItems.reduce((sum, item) => sum + (Number(item.qty) || 0), 0)} Suits (سوٹ)
+                              </span>
+                              {isBillInLoss && (
+                                <span className="bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 text-xs px-2.5 py-1 rounded-md font-bold flex items-center gap-1 border border-rose-300 dark:border-rose-800">
+                                  ⚠️ BILL LOSS: -PKR {billLossVal.toFixed(0)} (Cost: PKR {totalCostVal.toFixed(0)})
+                                </span>
+                              )}
+                            </div>
+                            <span className="font-mono text-emerald-600 dark:text-emerald-400 font-bold">PKR {totalSaleVal.toFixed(2)}</span>
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
                 </div>
@@ -2616,17 +2950,71 @@ export function Sales() {
                             onChange={e => {
                               setReturnItemSearchQuery(e.target.value);
                               setShowReturnItemDropdown(true);
+                              setSelectedReturnSearchIndex(0);
                               if (selectedReturnItemIdForAdd) setSelectedReturnItemIdForAdd('');
                             }}
                             onKeyDown={e => {
-                              if (e.key === 'Enter' && returnItemSearchQuery.trim()) {
-                                const branchInv = inventory.filter(i => i.branchId === (activeBranchId || targetBranchId));
-                                const exactMatch = branchInv.find(i => i.sku?.toLowerCase() === returnItemSearchQuery.trim().toLowerCase() || i.sku === returnItemSearchQuery.trim());
-                                if (exactMatch) {
+                              const branchInv = inventory.filter(i => i.branchId === (activeBranchId || targetBranchId));
+                              const filtered = branchInv.filter(i => 
+                                i.name.toLowerCase().includes(returnItemSearchQuery.toLowerCase()) || 
+                                (i.sku || '').toLowerCase().includes(returnItemSearchQuery.toLowerCase()) ||
+                                i.id === returnItemSearchQuery.trim()
+                              );
+
+                              if (e.key === 'ArrowDown') {
+                                e.preventDefault();
+                                setShowReturnItemDropdown(true);
+                                setSelectedReturnSearchIndex(prev => Math.min(prev + 1, Math.max(0, filtered.length - 1)));
+                                return;
+                              }
+                              if (e.key === 'ArrowUp') {
+                                e.preventDefault();
+                                setSelectedReturnSearchIndex(prev => Math.max(prev - 1, 0));
+                                return;
+                              }
+
+                              if (e.key === 'Enter') {
+                                if (returnItemSearchQuery.trim()) {
                                   e.preventDefault();
-                                  handleAddReturnItem(exactMatch, 1, exactMatch.price);
-                                  setReturnItemSearchQuery('');
-                                  setShowReturnItemDropdown(false);
+                                  const exactMatch = filtered.find(i => i.sku?.toLowerCase() === returnItemSearchQuery.trim().toLowerCase() || i.sku === returnItemSearchQuery.trim() || i.id === returnItemSearchQuery.trim());
+                                  const itemToPick = exactMatch || filtered[selectedReturnSearchIndex] || filtered[0];
+                                  if (itemToPick) {
+                                    handleAddReturnItem(itemToPick, 1, itemToPick.price);
+                                    setReturnItemSearchQuery('');
+                                    setShowReturnItemDropdown(false);
+                                    setSelectedReturnSearchIndex(0);
+                                    setTimeout(() => {
+                                      const inp = document.getElementById('return-item-search-input');
+                                      if (inp) {
+                                        inp.focus();
+                                        try { (inp as HTMLInputElement).select(); } catch {}
+                                      }
+                                    }, 40);
+                                  }
+                                  return;
+                                }
+                              }
+
+                              if (e.key === 'Tab') {
+                                if (returnItemSearchQuery.trim()) {
+                                  e.preventDefault();
+                                  const exactMatch = filtered.find(i => i.sku?.toLowerCase() === returnItemSearchQuery.trim().toLowerCase() || i.sku === returnItemSearchQuery.trim() || i.id === returnItemSearchQuery.trim());
+                                  const itemToPick = exactMatch || filtered[selectedReturnSearchIndex] || filtered[0];
+                                  if (itemToPick) {
+                                    handleAddReturnItem(itemToPick, 1, itemToPick.price);
+                                    setReturnItemSearchQuery('');
+                                    setShowReturnItemDropdown(false);
+                                    setSelectedReturnSearchIndex(0);
+                                    setTimeout(() => {
+                                      const allRetQty = document.querySelectorAll('input[data-return-item-field="qty"]');
+                                      if (allRetQty.length > 0) {
+                                        const target = allRetQty[allRetQty.length - 1] as HTMLInputElement;
+                                        target.focus();
+                                        try { target.select(); } catch {}
+                                      }
+                                    }, 60);
+                                  }
+                                  return;
                                 }
                               }
                             }}
@@ -2647,7 +3035,7 @@ export function Sales() {
                               {inventory.filter(i => i.branchId === (activeBranchId || targetBranchId)).filter(i => i.name.toLowerCase().includes(returnItemSearchQuery.toLowerCase()) || (i.sku || '').toLowerCase().includes(returnItemSearchQuery.toLowerCase())).length === 0 ? (
                                  <div className="px-4 py-3 text-sm text-slate-500 dark:text-slate-400 text-center">No items found</div>
                               ) : (
-                                inventory.filter(i => i.branchId === (activeBranchId || targetBranchId)).filter(i => i.name.toLowerCase().includes(returnItemSearchQuery.toLowerCase()) || (i.sku || '').toLowerCase().includes(returnItemSearchQuery.toLowerCase())).map(i => (
+                                inventory.filter(i => i.branchId === (activeBranchId || targetBranchId)).filter(i => i.name.toLowerCase().includes(returnItemSearchQuery.toLowerCase()) || (i.sku || '').toLowerCase().includes(returnItemSearchQuery.toLowerCase())).map((i, idx) => (
                                   <button
                                     key={i.id}
                                     type="button"
@@ -2655,11 +3043,25 @@ export function Sales() {
                                       handleAddReturnItem(i, 1, i.price);
                                       setReturnItemSearchQuery('');
                                       setShowReturnItemDropdown(false);
+                                      setTimeout(() => {
+                                        const inp = document.getElementById('return-item-search-input');
+                                        if (inp) {
+                                          inp.focus();
+                                          try { (inp as HTMLInputElement).select(); } catch {}
+                                        }
+                                      }, 40);
                                     }}
-                                    className="w-full flex justify-between items-center px-4 py-3 text-sm hover:bg-rose-50 dark:hover:bg-rose-950/40 border-b border-slate-100 dark:border-slate-800/50 last:border-0"
+                                    className={`w-full flex justify-between items-center px-4 py-3 text-sm border-b border-slate-100 dark:border-slate-800/50 last:border-0 transition text-left cursor-pointer ${
+                                      idx === selectedReturnSearchIndex
+                                        ? 'bg-rose-50 dark:bg-rose-950/70 border-l-4 border-l-rose-500 font-semibold text-rose-800 dark:text-rose-200'
+                                        : 'hover:bg-rose-50 dark:hover:bg-rose-950/40'
+                                    }`}
                                   >
                                     <div className="text-left">
-                                      <div className="font-medium text-slate-800 dark:text-slate-100">{i.name}</div>
+                                      <div className="font-medium text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                                        {idx === selectedReturnSearchIndex && <span className="text-rose-500 text-xs">▶</span>}
+                                        <span>{i.name}</span>
+                                      </div>
                                       {i.sku && <div className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-0.5">{i.sku}</div>}
                                     </div>
                                     <div className="text-right">
@@ -2692,6 +3094,9 @@ export function Sales() {
                                   <input 
                                     type="number" 
                                     min="1" 
+                                    id={`return-item-qty-${idx}`}
+                                    data-return-item-idx={idx}
+                                    data-return-item-field="qty"
                                     value={item.qty} 
                                     onChange={(e) => {
                                       const val = Number(e.target.value);
@@ -2701,7 +3106,31 @@ export function Sales() {
                                         setReturnItems(updated);
                                       }
                                     }}
-                                    className="w-16 px-1 py-0.5 text-center border border-rose-300 dark:border-rose-700 rounded-md text-sm text-slate-800 dark:text-slate-100"
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Tab' && !e.shiftKey) {
+                                        e.preventDefault();
+                                        const p = document.getElementById(`return-item-price-${idx}`);
+                                        if (p) {
+                                          p.focus();
+                                          try { (p as HTMLInputElement).select(); } catch {}
+                                        }
+                                      } else if (e.key === 'Tab' && e.shiftKey) {
+                                        e.preventDefault();
+                                        const s = document.getElementById('return-item-search-input');
+                                        if (s) {
+                                          s.focus();
+                                          try { (s as HTMLInputElement).select(); } catch {}
+                                        }
+                                      } else if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        const s = document.getElementById('return-item-search-input');
+                                        if (s) {
+                                          s.focus();
+                                          try { (s as HTMLInputElement).select(); } catch {}
+                                        }
+                                      }
+                                    }}
+                                    className="w-16 px-1 py-0.5 text-center border border-rose-300 dark:border-rose-700 rounded-md text-sm text-slate-800 dark:text-slate-100 font-bold bg-white dark:bg-slate-800"
                                   />
                                   <span>× {item.name}</span>
                                 </div>
@@ -2713,6 +3142,9 @@ export function Sales() {
                                 <span className="text-slate-400 text-xs">Return Rate:</span>
                                 <input 
                                   type="number" 
+                                  id={`return-item-price-${idx}`}
+                                  data-return-item-idx={idx}
+                                  data-return-item-field="price"
                                   value={item.price} 
                                   onChange={(e) => {
                                     const newPrice = Number(e.target.value);
@@ -2720,7 +3152,32 @@ export function Sales() {
                                     updated[idx].price = newPrice;
                                     setReturnItems(updated);
                                   }}
-                                  className="w-24 px-2 py-1 text-right border border-rose-300 dark:border-rose-700 rounded-md focus:border-rose-500 focus:ring-rose-500 focus:outline-none text-sm text-rose-600 font-bold"
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Tab' && !e.shiftKey) {
+                                      e.preventDefault();
+                                      // Tab from Return Rate returns to return-item-search-input
+                                      const s = document.getElementById('return-item-search-input');
+                                      if (s) {
+                                        s.focus();
+                                        try { (s as HTMLInputElement).select(); } catch {}
+                                      }
+                                    } else if (e.key === 'Tab' && e.shiftKey) {
+                                      e.preventDefault();
+                                      const q = document.getElementById(`return-item-qty-${idx}`);
+                                      if (q) {
+                                        q.focus();
+                                        try { (q as HTMLInputElement).select(); } catch {}
+                                      }
+                                    } else if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      const s = document.getElementById('return-item-search-input');
+                                      if (s) {
+                                        s.focus();
+                                        try { (s as HTMLInputElement).select(); } catch {}
+                                      }
+                                    }
+                                  }}
+                                  className="w-24 px-2 py-1 text-right border border-rose-300 dark:border-rose-700 rounded-md focus:border-rose-500 focus:ring-rose-500 focus:outline-none text-sm text-rose-600 font-bold bg-white dark:bg-slate-800"
                                 />
                                 <span className="w-28 text-right font-bold text-rose-600 border-l border-rose-200 dark:border-rose-800 pl-2">- PKR {((item.qty || 0) * (item.price || 0)).toFixed(2)}</span>
                                 <button type="button" onClick={() => setReturnItems(returnItems.filter((_, i) => i !== idx))} className="text-red-400 hover:text-red-600 ml-1 font-bold text-lg leading-none shrink-0" title="Remove return item">×</button>
@@ -2825,7 +3282,8 @@ export function Sales() {
                                 <label className="block text-[11px] uppercase tracking-widest text-emerald-600 dark:text-emerald-400 mb-1 font-bold">Amount Recv (PKR) <span className="text-rose-500">*</span></label>
                                 <input 
                                   type="number" 
-                                  min="0"
+                                  min="0" 
+                                  id="received-amount-input"
                                   placeholder="Enter cash received..."
                                   value={receivedAmount} 
                                   onChange={e => setReceivedAmount(e.target.value === '' ? '' : Number(e.target.value))} 
@@ -2833,6 +3291,10 @@ export function Sales() {
                                     if (e.key === 'Enter') {
                                       e.preventDefault();
                                       handleCheckout();
+                                    } else if (e.key === 'Tab' && !e.shiftKey) {
+                                      e.preventDefault();
+                                      const submitBtn = document.querySelector('button[data-bill-submit="true"]') as HTMLElement | null;
+                                      if (submitBtn) submitBtn.focus();
                                     }
                                   }}
                                   className="w-full rounded-md border border-emerald-400 px-4 py-3 bg-emerald-50 focus:bg-white text-lg font-black text-slate-900" 
@@ -2844,7 +3306,8 @@ export function Sales() {
                                   <label className="block text-[11px] uppercase tracking-widest text-emerald-600 dark:text-emerald-400 mb-1 font-bold">Cash Recv <span className="text-rose-500">*</span></label>
                                   <input 
                                     type="number" 
-                                    min="0"
+                                    min="0" 
+                                    id="split-cash-input"
                                     placeholder="0"
                                     value={splitCashAmount} 
                                     onChange={e => setSplitCashAmount(e.target.value === '' ? '' : Number(e.target.value))} 
@@ -2852,6 +3315,13 @@ export function Sales() {
                                       if (e.key === 'Enter') {
                                         e.preventDefault();
                                         handleCheckout();
+                                      } else if (e.key === 'Tab' && !e.shiftKey) {
+                                        e.preventDefault();
+                                        const onlineInp = document.getElementById('split-online-input');
+                                        if (onlineInp) {
+                                          onlineInp.focus();
+                                          try { (onlineInp as HTMLInputElement).select(); } catch {}
+                                        }
                                       }
                                     }}
                                     className="w-full rounded-md border border-emerald-400 px-3 py-3 bg-emerald-50 focus:bg-white text-lg font-black text-slate-900" 
@@ -2861,7 +3331,8 @@ export function Sales() {
                                   <label className="block text-[11px] uppercase tracking-widest text-sky-600 dark:text-sky-400 mb-1 font-bold">💳 Online Recv <span className="text-rose-500">*</span></label>
                                   <input 
                                     type="number" 
-                                    min="0"
+                                    min="0" 
+                                    id="split-online-input"
                                     placeholder="0"
                                     value={splitOnlineAmount} 
                                     onChange={e => setSplitOnlineAmount(e.target.value === '' ? '' : Number(e.target.value))} 
@@ -2869,6 +3340,10 @@ export function Sales() {
                                       if (e.key === 'Enter') {
                                         e.preventDefault();
                                         handleCheckout();
+                                      } else if (e.key === 'Tab' && !e.shiftKey) {
+                                        e.preventDefault();
+                                        const submitBtn = document.querySelector('button[data-bill-submit="true"]') as HTMLElement | null;
+                                        if (submitBtn) submitBtn.focus();
                                       }
                                     }}
                                     className="w-full rounded-md border border-sky-400 px-3 py-3 bg-sky-50 focus:bg-white text-lg font-black text-slate-900" 
@@ -3009,6 +3484,7 @@ export function Sales() {
                     <option value="All">All Bills</option>
                     <option value="In-Store">In-Store</option>
                     <option value="Online">Online</option>
+                    <option value="Loss">Loss Bills (نقصان والے بل)</option>
                   </select>
                 ) : (
                   <span className="text-xs font-semibold px-3 py-1.5 rounded bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
@@ -3021,7 +3497,21 @@ export function Sales() {
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
             {sales.filter(s => {
               if (isOnlineOnlyUser && s.saleType !== 'Online') return false;
-              const matchesType = filterType === 'All' || s.saleType === filterType;
+              
+              const isReturn = s.transactionType === 'Return';
+              const saleSubtotal = (s.items || []).reduce((acc: number, item: any) => acc + ((Number(item.price) || 0) * (Number(item.qty) || 0)), 0);
+              const cost = (s.items || []).reduce((acc: number, item: any) => {
+                let unitCost = item.cost;
+                if (unitCost === undefined || unitCost === 0 || unitCost === null || isNaN(Number(unitCost))) {
+                  const invItem = inventory.find(inv => inv.id === item.id);
+                  unitCost = Number(invItem?.cost || 0);
+                }
+                return acc + (Number(unitCost) * (Number(item.qty) || 0));
+              }, 0);
+              const discount = Number(s.discount) || 0;
+              const isLoss = !isReturn && (s.items && s.items.length > 0) && ((saleSubtotal - discount) < cost);
+
+              const matchesType = filterType === 'All' ? true : filterType === 'Loss' ? isLoss : s.saleType === filterType;
               const d = format(new Date(s.date || 0), 'yyyy-MM-dd');
               const startStr = format(invoiceStartDate || new Date(), 'yyyy-MM-dd');
               const endStr = format(invoiceEndDate || new Date(), 'yyyy-MM-dd');
@@ -3070,13 +3560,18 @@ export function Sales() {
               const isReturn = sale.transactionType === 'Return';
               const amount = isReturn ? -Math.abs(sale.total || 0) : Math.abs(sale.total || 0);
               let profit = 0;
-              if (!isReturn) {
-                const saleSubtotal = (sale.items || []).reduce((acc: number, item: any) => acc + ((Number(item.price) || 0) * (Number(item.qty) || 0)), 0);
-                const cost = (sale.items || []).reduce((acc: number, item: any) => acc + ((Number(item.cost) || 0) * (Number(item.qty) || 0)), 0);
-                const returnSubtotal = (sale.returnItems || []).reduce((acc: number, item: any) => acc + ((Number(item.price) || 0) * (Number(item.qty) || 0)), 0);
-                const returnCost = (sale.returnItems || []).reduce((acc: number, item: any) => acc + ((Number(item.cost) || 0) * (Number(item.qty) || 0)), 0);
+              if (!isReturn && sale.items && sale.items.length > 0) {
+                const saleSubtotal = sale.items.reduce((acc: number, item: any) => acc + ((Number(item.price) || 0) * (Number(item.qty) || 0)), 0);
+                const cost = sale.items.reduce((acc: number, item: any) => {
+                  let unitCost = item.cost;
+                  if (unitCost === undefined || unitCost === 0 || unitCost === null || isNaN(Number(unitCost))) {
+                    const invItem = inventory.find(inv => inv.id === item.id);
+                    unitCost = Number(invItem?.cost || 0);
+                  }
+                  return acc + (Number(unitCost) * (Number(item.qty) || 0));
+                }, 0);
                 const discount = Number(sale.discount) || 0;
-                profit = saleSubtotal - cost - discount - returnSubtotal + returnCost;
+                profit = saleSubtotal - cost - discount;
               }
               
               return (
@@ -3103,10 +3598,17 @@ export function Sales() {
                     <div className={`stat-value ${sale.transactionType === 'Return' ? 'text-rose-600' : 'text-sky-600'}`}>
                       PKR {(sale.total || 0).toFixed(2)}
                     </div>
-                    {(user?.role === 'super_admin' || user?.role === 'branch_admin') && sale.transactionType !== 'Return' && profit > 0 && (
-                      <div className="text-xs font-bold text-emerald-600 bg-emerald-50 px-2 py-1 rounded-md border border-emerald-100">
-                        Profit: PKR {profit.toFixed(2)}
-                      </div>
+                    {(user?.role === 'super_admin' || user?.role === 'branch_admin') && sale.transactionType !== 'Return' && (
+                      profit < 0 ? (
+                        <div className="text-xs font-bold text-rose-700 bg-rose-100 dark:bg-rose-950/80 px-2 py-1 rounded-md border border-rose-300 dark:border-rose-800 flex items-center gap-1">
+                          <TrendingDown className="w-3 h-3 text-rose-600" />
+                          <span>Loss: -PKR {Math.abs(profit).toFixed(2)}</span>
+                        </div>
+                      ) : profit > 0 ? (
+                        <div className="text-xs font-bold text-emerald-600 bg-emerald-50 px-2 py-1 rounded-md border border-emerald-100">
+                          Profit: PKR {profit.toFixed(2)}
+                        </div>
+                      ) : null
                     )}
                   </div>
                   {sale.transactionType !== 'Return' && sale.received !== undefined && (sale.received < sale.total || (sale.total || 0) < 0) && (

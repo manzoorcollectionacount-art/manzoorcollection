@@ -2,11 +2,23 @@ import React, { useEffect, useState } from 'react';
 import { useAuth, UserRole, AppUser } from '../context/AuthContext';
 import { useBranch } from '../context/BranchContext';
 import { useSettings } from '../context/SettingsContext';
-import { collection, query, where, doc, setDoc, updateDoc, deleteDoc } from '../lib/customFirestore';
+import { collection, query, where, doc, setDoc, updateDoc, deleteDoc, generateFirestoreId } from '../lib/customFirestore';
 import { createUserWithEmailAndPassword } from 'firebase/auth';
 import { db, safeCollectionSnapshot, secondaryAuth } from '../lib/firebase';
-import { Plus, UserCog, Trash2, KeyRound, Edit, Check, X, ShieldCheck } from 'lucide-react';
+import { apiFetch } from '../lib/apiUrl';
+import { Plus, UserCog, Trash2, KeyRound, Edit, Check, X, ShieldCheck, Copy } from 'lucide-react';
 import toast from 'react-hot-toast';
+
+function generateSecureTempPassword(length = 12): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%';
+  const buf = new Uint32Array(length);
+  window.crypto.getRandomValues(buf);
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    out += chars[buf[i] % chars.length];
+  }
+  return out;
+}
 
 export function Users() {
   const { user } = useAuth();
@@ -29,6 +41,11 @@ export function Users() {
   const [editRole, setEditRole] = useState<UserRole>('sales_stock_only');
   const [editBranchId, setEditBranchId] = useState<string>('main');
   const [isUpdating, setIsUpdating] = useState(false);
+
+  // Security Modals (replace browser alert/confirm)
+  const [showGenerateConfirm, setShowGenerateConfirm] = useState(false);
+  const [generatedCreds, setGeneratedCreds] = useState<{ branchName: string; email: string; password: string }[]>([]);
+  const [deleteTarget, setDeleteTarget] = useState<{ uid: string; role: string; name?: string } | null>(null);
 
   useEffect(() => {
     if (!user) return;
@@ -58,33 +75,54 @@ export function Users() {
   }, [user, activeBranchId]);
 
   const handleGenerateDefaults = async () => {
-    if (!confirm("Are you sure you want to generate default login accounts for all branches? Existing emails will fail gracefully.")) return;
+    setShowGenerateConfirm(false);
     setIsSubmitting(true);
-    let successCount = 0;
-    
-    const branchesToProcess = [{id: 'main', name: 'Main Branch HQ'}, ...branches.filter(b=>b.id!=='main')];
-    
+    const created: { branchName: string; email: string; password: string }[] = [];
+
+    const branchesToProcess = [{ id: 'main', name: 'Main Branch HQ' }, ...branches.filter((b) => b.id !== 'main')];
+
     for (const b of branchesToProcess) {
       const bEmail = `${b.name.toLowerCase().replace(/[^a-z0-9]/g, '')}@manzoor.com`;
-      const bPass = "manzoor123";
+      const bPass = generateSecureTempPassword(12);
       try {
-        const cred = await createUserWithEmailAndPassword(secondaryAuth, bEmail, bPass);
-        await setDoc(doc(db, 'users', cred.user.uid), {
+        let newUid = generateFirestoreId();
+        if (typeof navigator === 'undefined' || navigator.onLine) {
+          try {
+            const cred = await createUserWithEmailAndPassword(secondaryAuth, bEmail, bPass);
+            newUid = cred.user.uid;
+            secondaryAuth.signOut().catch(() => {});
+          } catch (fbErr: any) {
+            if (fbErr?.code === 'auth/email-already-in-use') {
+              throw fbErr;
+            }
+          }
+        }
+        const profile = {
           email: bEmail,
           name: `${b.name} Admin`,
           role: 'branch_admin',
           branchId: b.id,
-          tenantId: user?.tenantId || user?.uid
+          tenantId: user?.tenantId || user?.uid,
+        };
+        await setDoc(doc(db, 'users', newUid), profile);
+        await apiFetch('/api/auth/offline-set-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...profile, uid: newUid, password: bPass }),
         });
-        secondaryAuth.signOut().catch(()=>{});
-        successCount++;
+        created.push({ branchName: b.name, email: bEmail, password: bPass });
       } catch (err: any) {
         console.warn(`Failed to create ${bEmail}: ${err.message}`);
       }
     }
-    
+
     setIsSubmitting(false);
-    alert(`Generated ${successCount} branch accounts successfully! Default password is 'manzoor123'. Check the list below for the exact emails.`);
+    if (created.length > 0) {
+      setGeneratedCreds(created);
+      toast.success(`Generated ${created.length} branch account(s). Save these credentials now.`);
+    } else {
+      toast('All branch accounts already exist or could not be created.');
+    }
   };
 
   const handleAddUser = async (e: React.FormEvent) => {
@@ -93,31 +131,57 @@ export function Users() {
       setErrorMsg("Please select a branch.");
       return;
     }
+
+    const normalizedEmail = email.trim().toLowerCase();
+    if (users.some(u => (u.email || '').trim().toLowerCase() === normalizedEmail)) {
+      setErrorMsg("An account with this email already exists in the system.");
+      return;
+    }
     
     setErrorMsg('');
     setIsSubmitting(true);
     
     let bAuth = secondaryAuth;
     try {
-      if (branchIdForNewUser && branchIdForNewUser !== 'main') {
-        const branch = branches.find(b => b.id === branchIdForNewUser);
-        const branchConfig = (branch as any)?.firebaseConfig;
-        if (branchConfig) {
-          const { getSecondaryAuthForBranch } = await import('../lib/firebase');
-          bAuth = getSecondaryAuthForBranch(branchConfig);
+      let newUid = generateFirestoreId();
+
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        try {
+          if (branchIdForNewUser && branchIdForNewUser !== 'main') {
+            const branch = branches.find(b => b.id === branchIdForNewUser);
+            const branchConfig = (branch as any)?.firebaseConfig;
+            if (branchConfig) {
+              const { getSecondaryAuthForBranch } = await import('../lib/firebase');
+              bAuth = getSecondaryAuthForBranch(branchConfig);
+            }
+          }
+          const userCredential = await createUserWithEmailAndPassword(bAuth, normalizedEmail, password);
+          newUid = userCredential.user.uid;
+        } catch (fbErr: any) {
+          if (fbErr?.code === 'auth/email-already-in-use') {
+            throw fbErr;
+          }
+          // If offline/network error, proceed with local MSSQL/Postgres account creation
+          console.warn('Creating user in local offline database mode:', fbErr?.message);
         }
       }
-      
-      const userCredential = await createUserWithEmailAndPassword(bAuth, email, password);
-      const newUid = userCredential.user.uid;
-      
-      // Save profile in Firestore
-      await setDoc(doc(db, 'users', newUid), {
-        email,
+
+      const profile = {
+        email: normalizedEmail,
         name,
         role,
         branchId: role === 'super_admin' ? null : branchIdForNewUser,
         tenantId: user?.tenantId || user?.uid
+      };
+      
+      // Save profile in active DB (MSSQL or Postgres)
+      await setDoc(doc(db, 'users', newUid), profile);
+
+      // Store offline login password hash so user can always sign in without internet
+      await apiFetch('/api/auth/offline-set-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...profile, uid: newUid, password }),
       });
       
       toast.success(`User ${name} created with ${getRoleLabel(role)} access!`);
@@ -161,23 +225,27 @@ export function Users() {
     }
   };
 
-  const handleDelete = async (targetUserId: string, targetRole: string) => {
+  const handleDeleteRequest = (targetUserId: string, targetRole: string, targetName?: string) => {
     if (targetRole === 'super_admin' && user?.role !== 'super_admin') {
-      alert("Only a Super Admin can delete another Super Admin.");
+      toast.error('Only a Super Admin can delete another Super Admin.');
       return;
     }
     if (targetUserId === user?.uid) {
-      alert("You cannot delete your own account.");
+      toast.error('You cannot delete your own account.');
       return;
     }
-    
-    if (confirm("Are you sure you want to remove this user from the system?\nWarning: This only removes their profile.")) {
-      try {
-        await deleteDoc(doc(db, 'users', targetUserId));
-        toast.success("User profile deleted.");
-      } catch (e: any) {
-        alert("Failed to delete user profile: " + e.message);
-      }
+    setDeleteTarget({ uid: targetUserId, role: targetRole, name: targetName });
+  };
+
+  const confirmDeleteUser = async () => {
+    if (!deleteTarget) return;
+    try {
+      await deleteDoc(doc(db, 'users', deleteTarget.uid));
+      toast.success('User profile deleted.');
+    } catch (e: any) {
+      toast.error('Failed to delete user profile: ' + e.message);
+    } finally {
+      setDeleteTarget(null);
     }
   };
 
@@ -212,9 +280,9 @@ export function Users() {
         <div className="flex gap-2">
           {user?.role === 'super_admin' && (
             <button
-              onClick={handleGenerateDefaults}
+              onClick={() => setShowGenerateConfirm(true)}
               disabled={isSubmitting}
-              className="flex items-center px-4 py-2 bg-amber-100 text-amber-700 font-medium rounded-md hover:bg-amber-200 transition shadow-sm text-sm"
+              className="flex items-center px-4 py-2 bg-amber-100 text-amber-700 font-medium rounded-md hover:bg-amber-200 transition shadow-sm text-sm cursor-pointer"
             >
               Generate Branch Logins
             </button>
@@ -434,7 +502,7 @@ export function Users() {
                     </button>
                   )}
                   {u.uid !== user?.uid && user?.role === 'super_admin' && enableDeletion && (
-                    <button onClick={() => handleDelete(u.uid, u.role)} className="text-red-500 hover:text-red-700" title="Delete User">
+                    <button onClick={() => handleDeleteRequest(u.uid, u.role, u.name)} className="text-red-500 hover:text-red-700 cursor-pointer" title="Delete User">
                       <Trash2 className="w-4 h-4 inline" />
                     </button>
                   )}
@@ -444,6 +512,110 @@ export function Users() {
           </tbody>
         </table>
       </div>
+
+      {/* Confirm Generate Branch Logins Modal */}
+      {showGenerateConfirm && (
+        <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 p-6 rounded-xl shadow-xl border border-slate-200 dark:border-slate-700 max-w-md w-full space-y-4">
+            <h3 className="text-lg font-bold text-slate-800 dark:text-slate-100">Generate Branch Admin Accounts</h3>
+            <p className="text-sm text-slate-600 dark:text-slate-300">
+              This will generate branch administrator logins with unique random passwords for branches that do not yet have an account.
+            </p>
+            <div className="flex justify-end gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowGenerateConfirm(false)}
+                className="px-4 py-2 border border-slate-300 dark:border-slate-600 rounded text-sm font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleGenerateDefaults}
+                className="px-4 py-2 bg-amber-600 text-white rounded text-sm font-medium hover:bg-amber-700 cursor-pointer"
+              >
+                Generate Now
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* One-time Generated Passwords Display Modal */}
+      {generatedCreds.length > 0 && (
+        <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 p-6 rounded-xl shadow-xl border border-slate-200 dark:border-slate-700 max-w-lg w-full space-y-4">
+            <div className="flex justify-between items-center border-b pb-3">
+              <h3 className="text-lg font-bold text-slate-800 dark:text-slate-100">Branch Login Credentials</h3>
+              <button onClick={() => setGeneratedCreds([])} className="text-slate-400 hover:text-slate-600 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-amber-600 dark:text-amber-400 font-medium">
+              Copy and share these randomly generated passwords securely. They will not be shown again.
+            </p>
+            <div className="space-y-2 max-h-64 overflow-y-auto">
+              {generatedCreds.map((c) => (
+                <div key={c.email} className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-between gap-2 text-xs">
+                  <div>
+                    <div className="font-semibold text-slate-800 dark:text-slate-100">{c.branchName}</div>
+                    <div className="font-mono text-slate-600 dark:text-slate-300">{c.email}</div>
+                    <div className="font-mono font-bold text-emerald-600 dark:text-emerald-400">{c.password}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard.writeText(`${c.email} / ${c.password}`);
+                      toast.success('Copied credentials!');
+                    }}
+                    className="p-2 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 hover:bg-slate-100 cursor-pointer"
+                    title="Copy"
+                  >
+                    <Copy className="w-4 h-4" />
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div className="flex justify-end pt-2">
+              <button
+                type="button"
+                onClick={() => setGeneratedCreds([])}
+                className="px-4 py-2 bg-sky-600 text-white rounded text-sm font-medium hover:bg-sky-700 cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Delete User Modal */}
+      {deleteTarget && (
+        <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 p-6 rounded-xl shadow-xl border border-slate-200 dark:border-slate-700 max-w-md w-full space-y-4">
+            <h3 className="text-lg font-bold text-slate-800 dark:text-slate-100">Remove User Profile</h3>
+            <p className="text-sm text-slate-600 dark:text-slate-300">
+              Are you sure you want to remove <strong>{deleteTarget.name || 'this user'}</strong> from the system?
+            </p>
+            <div className="flex justify-end gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 border border-slate-300 dark:border-slate-600 rounded text-sm font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmDeleteUser}
+                className="px-4 py-2 bg-red-600 text-white rounded text-sm font-medium hover:bg-red-700 cursor-pointer"
+              >
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

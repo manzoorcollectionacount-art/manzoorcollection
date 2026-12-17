@@ -56,15 +56,7 @@ export function Payroll() {
   const [advances, setAdvances] = useState('');
   const [recentAdvance, setRecentAdvance] = useState('');
   
-  const getDaysInMonth = (mStr: string) => {
-    try {
-      const [yyyy, mm] = (mStr || '').split('-');
-      if (!yyyy || !mm) return '30';
-      return new Date(Number(yyyy), Number(mm), 0).getDate().toString();
-    } catch (e) {
-      return '30';
-    }
-  };
+  const getDaysInMonth = (_mStr?: string) => '30';
   
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [selectedPrintSlip, setSelectedPrintSlip] = useState<any>(null);
@@ -124,14 +116,10 @@ export function Payroll() {
       }
 
       if (emp.monthlySalary) {
-        let daysInMonth = 30;
-        if (currentMonth) {
-          const [yyyy, mm] = currentMonth.split('-');
-          daysInMonth = new Date(Number(yyyy), Number(mm), 0).getDate() || 30;
-        }
         const dToKeep = attendedDaysStr || days || batchWorkingDays || '26';
         setDays(dToKeep);
-        const dailyEq = emp.monthlySalary / daysInMonth;
+        // Fixed standard 30-day formula for all months
+        const dailyEq = emp.monthlySalary / 30;
         setBaseSalary(Math.round(dailyEq * Number(dToKeep)).toString());
       } else if (emp.dailyWage) {
         if (attendedDaysStr) {
@@ -158,12 +146,8 @@ export function Payroll() {
 
     const d = Number(val) || 0;
     if (emp.monthlySalary) {
-      let daysInMonth = 30;
-      if (currentMonth) {
-        const [yyyy, mm] = currentMonth.split('-');
-        daysInMonth = new Date(Number(yyyy), Number(mm), 0).getDate();
-      }
-      const dailyEq = emp.monthlySalary / daysInMonth;
+      // Fixed standard 30-day formula for all months
+      const dailyEq = emp.monthlySalary / 30;
       setBaseSalary(Math.round(dailyEq * d).toString());
     } else if (emp.dailyWage) {
       setBaseSalary((emp.dailyWage * d).toString());
@@ -476,10 +460,10 @@ export function Payroll() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setBatchWorkingDays(getDaysInMonth(activeFolderMonth || month))}
-                  className={`px-2.5 py-1 text-xs font-semibold rounded border transition-colors ${batchWorkingDays === getDaysInMonth(activeFolderMonth || month) ? 'bg-sky-600 text-white border-sky-600' : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-200'}`}
+                  onClick={() => setBatchWorkingDays('30')}
+                  className={`px-2.5 py-1 text-xs font-semibold rounded border transition-colors ${batchWorkingDays === '30' ? 'bg-sky-600 text-white border-sky-600' : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-200'}`}
                 >
-                  {getDaysInMonth(activeFolderMonth || month)} Days (Full Month)
+                  30 Days (Full Month / 30 دن)
                 </button>
               </div>
             </div>
@@ -956,17 +940,14 @@ const EmployeePayrollRow: React.FC<EmployeePayrollRowProps> = ({
 
   React.useEffect(() => {
     if (!isCustomized) {
-      let daysInMonth = 30;
-      if (month) {
-        const [yyyy, mm] = month.split('-');
-        daysInMonth = new Date(Number(yyyy), Number(mm), 0).getDate() || 30;
-      }
+      // Standard fixed 30-day formula for all months (salary always divided by 30)
+      const daysInMonth = 30;
 
       let activeDays = defaultWorkingDays || '26';
       if (empAtt.totalRecs > 0) {
         if (empAtt.chutiDays > 0 && emp.monthlySalary) {
-          // Deduct chutiyan from full month days (or default working days if lower)
-          const baseTotalDays = Number(defaultWorkingDays) || daysInMonth;
+          // Deduct chutiyan from standard 30 days (or default working days if lower)
+          const baseTotalDays = Number(defaultWorkingDays) || 30;
           activeDays = Math.max(0, baseTotalDays - empAtt.chutiDays).toString();
         } else if (empAtt.present + empAtt.halfDay > 0 && !emp.monthlySalary) {
           activeDays = (empAtt.present + empAtt.halfDay * 0.5).toString();
@@ -976,7 +957,8 @@ const EmployeePayrollRow: React.FC<EmployeePayrollRowProps> = ({
       setDays(activeDays);
       const d = Number(activeDays) || 0;
       if (emp.monthlySalary) {
-        const dailyEq = emp.monthlySalary / daysInMonth;
+        // Always divide by 30
+        const dailyEq = emp.monthlySalary / 30;
         setBaseSalary(Math.round(dailyEq * d).toString());
       } else if (emp.dailyWage) {
         setBaseSalary(Math.round(emp.dailyWage * d).toString());
@@ -992,9 +974,8 @@ const EmployeePayrollRow: React.FC<EmployeePayrollRowProps> = ({
     }
     const d = Number(val) || 0;
     if (emp.monthlySalary) {
-      const [yyyy, mm] = (month || '').split('-');
-      const daysInMonth = (yyyy && mm) ? new Date(Number(yyyy), Number(mm), 0).getDate() : 30;
-      const dailyEq = emp.monthlySalary / daysInMonth;
+      // Always divide by 30
+      const dailyEq = emp.monthlySalary / 30;
       setBaseSalary(Math.round(dailyEq * d).toString());
     } else if (emp.dailyWage) {
       setBaseSalary((emp.dailyWage * d).toString());

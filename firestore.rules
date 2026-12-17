@@ -2,13 +2,13 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Reusable helpers
+    // Reusable authentication & role-based helpers
     function isSignedIn() {
       return request.auth != null;
     }
 
     function isValidId(id) {
-      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+      return id is string && id.size() >= 1 && id.size() <= 255 && id.matches('^[a-zA-Z0-9_\\-.:]+$');
     }
 
     function incoming() {
@@ -19,61 +19,233 @@ service cloud.firestore {
       return resource.data;
     }
 
-    function isTenantOwner(tenantId) {
-      return isSignedIn() && (request.auth.uid == tenantId || request.auth.token.email == tenantId);
+    function isRegisteredUser() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
     }
 
-    // Default deny
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isBootstrappedSuperAdmin() {
+      return isSignedIn() &&
+        request.auth.token.email == 'clintkarachi@gmail.com' &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isSuperAdmin() {
+      return isBootstrappedSuperAdmin() || (isRegisteredUser() && userDoc().role == 'super_admin');
+    }
+
+    function isBranchAdmin() {
+      return isSuperAdmin() || (isRegisteredUser() && userDoc().role == 'branch_admin');
+    }
+
+    function isStaffRole() {
+      return isRegisteredUser() && userDoc().role in [
+        'super_admin',
+        'branch_admin',
+        'staff',
+        'billing_only',
+        'limited_access',
+        'sales_stock_only',
+        'online_team',
+        'new_limited_access',
+        'cashier',
+        'online_sale_login'
+      ];
+    }
+
+    function userBranch() {
+      return isRegisteredUser() ? userDoc().branchId : null;
+    }
+
+    function belongsToUserBranch(branchId) {
+      return isSuperAdmin() ||
+        (isRegisteredUser() &&
+          (userBranch() == null || userBranch() == 'all' || branchId == null || branchId == userBranch()));
+    }
+
+    // Default deny for everything unmatched
     match /{document=**} {
       allow read, write: if false;
     }
 
-    // Expense Account Heads
-    match /expenseAccountHeads/{headId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn() && incoming().tenantId != null && incoming().name is string;
-      allow update, delete: if isSignedIn() && (existing().tenantId == request.auth.uid || existing().tenantId == request.auth.token.email);
+    // Users & Roles (prevents unauthenticated scraping and self privilege escalation)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (
+        isSuperAdmin() ||
+        (isSignedIn() && request.auth.uid == userId) ||
+        (isBranchAdmin() && existing().branchId == userBranch())
+      );
+      allow list: if isSuperAdmin() || (isBranchAdmin() && resource.data.branchId == userBranch());
+      allow create: if isValidId(userId) &&
+        incoming().email is string &&
+        incoming().role is string &&
+        !('offlinePasswordHash' in incoming()) &&
+        !('offlinePassword' in incoming()) &&
+        (
+          isSuperAdmin() ||
+          (isBranchAdmin() && incoming().role != 'super_admin' && incoming().branchId == userBranch())
+        );
+      allow update: if isValidId(userId) &&
+        !('offlinePasswordHash' in incoming()) &&
+        !('offlinePassword' in incoming()) &&
+        (
+          isSuperAdmin() ||
+          (isBranchAdmin() && existing().role != 'super_admin' && incoming().role != 'super_admin' && incoming().branchId == userBranch())
+        );
+      allow delete: if isValidId(userId) && isSuperAdmin() && request.auth.uid != userId;
     }
 
-    // Existing collections - providing basic access for now to avoid breaking the app
-    match /users/{userId} {
-      allow read, write: if isSignedIn();
-    }
+    // Branches & Global System Settings
     match /branches/{branchId} {
-      allow read, write: if isSignedIn();
+      allow read: if isValidId(branchId) && (isSuperAdmin() || isRegisteredUser());
+      allow create, update, delete: if isValidId(branchId) && isSuperAdmin();
     }
-    match /inventory/{itemId} {
-      allow read, write: if isSignedIn();
+
+    match /settings/{settingId} {
+      allow read: if isValidId(settingId) && (isSuperAdmin() || isRegisteredUser());
+      allow create, update, delete: if isValidId(settingId) && isSuperAdmin();
     }
-    match /sales/{saleId} {
-      allow read, write: if isSignedIn();
+
+    match /counters/{counterId} {
+      allow read, create, update: if isValidId(counterId) && (isSuperAdmin() || isStaffRole());
+      allow delete: if isValidId(counterId) && isSuperAdmin();
     }
-    match /purchases/{purchaseId} {
-      allow read, write: if isSignedIn();
-    }
-    match /customers/{customerId} {
-      allow read, write: if isSignedIn();
-    }
-    match /vendors/{vendorId} {
-      allow read, write: if isSignedIn();
-    }
-    match /employees/{employeeId} {
-      allow read, write: if isSignedIn();
-    }
-    match /ledger/{ledgerId} {
-      allow read, write: if isSignedIn();
-    }
+
+    // Audit Logs
     match /activity_logs/{logId} {
-      allow read, write: if isSignedIn();
+      allow read: if isValidId(logId) && (isSuperAdmin() || (isBranchAdmin() && belongsToUserBranch(resource.data.branchId)));
+      allow create: if isValidId(logId) && (isSuperAdmin() || isStaffRole()) && incoming().action is string;
+      allow update, delete: if isValidId(logId) && isSuperAdmin();
     }
+
+    // Branch-Isolated Financial & HR Collections
+    match /sales/{saleId} {
+      allow read: if isValidId(saleId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(resource.data.branchId)));
+      allow create: if isValidId(saleId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(incoming().branchId))) && incoming().keys().size() > 0;
+      allow update: if isValidId(saleId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(existing().branchId) && belongsToUserBranch(incoming().branchId)));
+      allow delete: if isValidId(saleId) && (isSuperAdmin() || (isBranchAdmin() && belongsToUserBranch(existing().branchId)));
+    }
+
+    match /purchases/{purchaseId} {
+      allow read: if isValidId(purchaseId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(resource.data.branchId)));
+      allow create: if isValidId(purchaseId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(incoming().branchId))) && incoming().keys().size() > 0;
+      allow update: if isValidId(purchaseId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(existing().branchId) && belongsToUserBranch(incoming().branchId)));
+      allow delete: if isValidId(purchaseId) && (isSuperAdmin() || (isBranchAdmin() && belongsToUserBranch(existing().branchId)));
+    }
+
+    match /ledger/{ledgerId} {
+      allow read: if isValidId(ledgerId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(resource.data.branchId)));
+      allow create: if isValidId(ledgerId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(incoming().branchId))) && incoming().keys().size() > 0;
+      allow update: if isValidId(ledgerId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(existing().branchId) && belongsToUserBranch(incoming().branchId)));
+      allow delete: if isValidId(ledgerId) && (isSuperAdmin() || (isBranchAdmin() && belongsToUserBranch(existing().branchId)));
+    }
+
+    match /expenses/{expenseId} {
+      allow read: if isValidId(expenseId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(resource.data.branchId)));
+      allow create: if isValidId(expenseId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(incoming().branchId))) && incoming().keys().size() > 0;
+      allow update: if isValidId(expenseId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(existing().branchId) && belongsToUserBranch(incoming().branchId)));
+      allow delete: if isValidId(expenseId) && (isSuperAdmin() || (isBranchAdmin() && belongsToUserBranch(existing().branchId)));
+    }
+
+    match /payroll/{payrollId} {
+      allow read: if isValidId(payrollId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(resource.data.branchId)));
+      allow create: if isValidId(payrollId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(incoming().branchId))) && incoming().keys().size() > 0;
+      allow update: if isValidId(payrollId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(existing().branchId) && belongsToUserBranch(incoming().branchId)));
+      allow delete: if isValidId(payrollId) && (isSuperAdmin() || (isBranchAdmin() && belongsToUserBranch(existing().branchId)));
+    }
+
+    match /employees/{employeeId} {
+      allow read: if isValidId(employeeId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(resource.data.branchId)));
+      allow create: if isValidId(employeeId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(incoming().branchId))) && incoming().keys().size() > 0;
+      allow update: if isValidId(employeeId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(existing().branchId) && belongsToUserBranch(incoming().branchId)));
+      allow delete: if isValidId(employeeId) && (isSuperAdmin() || (isBranchAdmin() && belongsToUserBranch(existing().branchId)));
+    }
+
+    match /attendance/{attId} {
+      allow read: if isValidId(attId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(resource.data.branchId)));
+      allow create: if isValidId(attId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(incoming().branchId))) && incoming().keys().size() > 0;
+      allow update: if isValidId(attId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(existing().branchId) && belongsToUserBranch(incoming().branchId)));
+      allow delete: if isValidId(attId) && (isSuperAdmin() || (isBranchAdmin() && belongsToUserBranch(existing().branchId)));
+    }
+
     match /ownerTransactions/{txId} {
-      allow read, write: if isSignedIn();
+      allow read: if isValidId(txId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(resource.data.branchId)));
+      allow create: if isValidId(txId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(incoming().branchId))) && incoming().keys().size() > 0;
+      allow update: if isValidId(txId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(existing().branchId) && belongsToUserBranch(incoming().branchId)));
+      allow delete: if isValidId(txId) && (isSuperAdmin() || (isBranchAdmin() && belongsToUserBranch(existing().branchId)));
     }
+
+    match /dailyOpeningCash/{cashId} {
+      allow read: if isValidId(cashId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(resource.data.branchId)));
+      allow create: if isValidId(cashId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(incoming().branchId))) && incoming().keys().size() > 0;
+      allow update: if isValidId(cashId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(existing().branchId) && belongsToUserBranch(incoming().branchId)));
+      allow delete: if isValidId(cashId) && (isSuperAdmin() || (isBranchAdmin() && belongsToUserBranch(existing().branchId)));
+    }
+
     match /employeePurchases/{purchaseId} {
-      allow read, write: if isSignedIn();
+      allow read: if isValidId(purchaseId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(resource.data.branchId)));
+      allow create: if isValidId(purchaseId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(incoming().branchId))) && incoming().keys().size() > 0;
+      allow update: if isValidId(purchaseId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(existing().branchId) && belongsToUserBranch(incoming().branchId)));
+      allow delete: if isValidId(purchaseId) && (isSuperAdmin() || (isBranchAdmin() && belongsToUserBranch(existing().branchId)));
     }
+
     match /employeeReturns/{returnId} {
-      allow read, write: if isSignedIn();
+      allow read: if isValidId(returnId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(resource.data.branchId)));
+      allow create: if isValidId(returnId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(incoming().branchId))) && incoming().keys().size() > 0;
+      allow update: if isValidId(returnId) && (isSuperAdmin() || (isStaffRole() && belongsToUserBranch(existing().branchId) && belongsToUserBranch(incoming().branchId)));
+      allow delete: if isValidId(returnId) && (isSuperAdmin() || (isBranchAdmin() && belongsToUserBranch(existing().branchId)));
+    }
+
+    // Operational Catalogs & Shared Entities
+    match /inventory/{itemId} {
+      allow read: if isValidId(itemId) && (isSuperAdmin() || isStaffRole());
+      allow create, update: if isValidId(itemId) && (isSuperAdmin() || isStaffRole()) && incoming().keys().size() > 0;
+      allow delete: if isValidId(itemId) && (isSuperAdmin() || isBranchAdmin());
+    }
+
+    match /customers/{customerId} {
+      allow read: if isValidId(customerId) && (isSuperAdmin() || isStaffRole());
+      allow create, update: if isValidId(customerId) && (isSuperAdmin() || isStaffRole()) && incoming().keys().size() > 0;
+      allow delete: if isValidId(customerId) && (isSuperAdmin() || isBranchAdmin());
+    }
+
+    match /vendors/{vendorId} {
+      allow read: if isValidId(vendorId) && (isSuperAdmin() || isStaffRole());
+      allow create, update: if isValidId(vendorId) && (isSuperAdmin() || isStaffRole()) && incoming().keys().size() > 0;
+      allow delete: if isValidId(vendorId) && (isSuperAdmin() || isBranchAdmin());
+    }
+
+    match /salesmen/{salesmanId} {
+      allow read: if isValidId(salesmanId) && (isSuperAdmin() || isStaffRole());
+      allow create, update: if isValidId(salesmanId) && (isSuperAdmin() || isStaffRole()) && incoming().keys().size() > 0;
+      allow delete: if isValidId(salesmanId) && (isSuperAdmin() || isBranchAdmin());
+    }
+
+    match /onlineSalesEmployees/{empId} {
+      allow read: if isValidId(empId) && (isSuperAdmin() || isStaffRole());
+      allow create, update: if isValidId(empId) && (isSuperAdmin() || isStaffRole()) && incoming().keys().size() > 0;
+      allow delete: if isValidId(empId) && (isSuperAdmin() || isBranchAdmin());
+    }
+
+    match /stock_transfers/{transferId} {
+      allow read: if isValidId(transferId) && (isSuperAdmin() || isStaffRole());
+      allow create, update: if isValidId(transferId) && (isSuperAdmin() || isStaffRole()) && incoming().keys().size() > 0;
+      allow delete: if isValidId(transferId) && (isSuperAdmin() || isBranchAdmin());
+    }
+
+    match /chart_of_accounts/{accountId} {
+      allow read: if isValidId(accountId) && (isSuperAdmin() || isStaffRole());
+      allow create, update: if isValidId(accountId) && (isSuperAdmin() || isStaffRole()) && incoming().keys().size() > 0;
+      allow delete: if isValidId(accountId) && (isSuperAdmin() || isBranchAdmin());
+    }
+
+    match /expenseAccountHeads/{headId} {
+      allow read: if isValidId(headId) && (isSuperAdmin() || isStaffRole());
+      allow create, update: if isValidId(headId) && (isSuperAdmin() || isStaffRole()) && incoming().name is string;
+      allow delete: if isValidId(headId) && (isSuperAdmin() || isBranchAdmin());
     }
   }
 }

@@ -3,10 +3,11 @@ import { useBranch } from '../context/BranchContext';
 import { collection, query, where, onSnapshot, Timestamp, doc, setDoc, updateDoc, getDocs, getDoc, runTransaction, writeBatch, addDoc, deleteDoc } from '../lib/customFirestore';
 import { db, safeGetDocs, safeCollectionSnapshot } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
-import { FileText, Plus, Trash2, Calendar, Search, Tag, Wallet, Printer, X } from 'lucide-react';
+import { FileText, Plus, Trash2, Calendar, Search, Tag, Wallet, Printer, X, Edit, AlertCircle } from 'lucide-react';
 import { format, isValid } from 'date-fns';
-import { safeFormat } from '../lib/utils';
+import { safeFormat, parseLocalDateMs, subscribeMidnightOrResume } from '../lib/utils';
 import { recordActivityLog } from '../lib/activityLogger';
+import toast from 'react-hot-toast';
 
 export function Expenses() {
   const { activeBranchId, branches } = useBranch();
@@ -19,6 +20,20 @@ export function Expenses() {
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [printExpense, setPrintExpense] = useState<any>(null);
+
+  // In-app Delete Confirmation Modal State
+  const [deleteExpenseItem, setDeleteExpenseItem] = useState<any | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+
+  // Edit Expense State
+  const [editExpenseItem, setEditExpenseItem] = useState<any | null>(null);
+  const [isEditing, setIsEditing] = useState(false);
+  const [editForm, setEditForm] = useState({
+    date: '',
+    account: '',
+    description: '',
+    amount: ''
+  });
   
   const [isAdding, setIsAdding] = useState(false);
   const [targetBranchId, setTargetBranchId] = useState('');
@@ -29,6 +44,18 @@ export function Expenses() {
     amount: '',
     paidByVendorId: ''
   });
+  const expenseTodayRef = React.useRef(format(new Date(), 'yyyy-MM-dd'));
+
+  useEffect(() => {
+    return subscribeMidnightOrResume(() => {
+      const curToday = format(new Date(), 'yyyy-MM-dd');
+      if (curToday !== expenseTodayRef.current) {
+        const prevToday = expenseTodayRef.current;
+        expenseTodayRef.current = curToday;
+        setNewExpense(prev => (prev.date === prevToday ? { ...prev, date: curToday } : prev));
+      }
+    });
+  }, []);
 
   // Extract unique accounts for the filter dropdown
   const uniqueAccounts = Array.from(new Set(expenses.map(e => String(e.reference || '').split(' - ')[0] || 'General'))).sort();
@@ -54,7 +81,7 @@ export function Expenses() {
     const unsub = safeCollectionSnapshot(q, snap => {
        const expData = snap.docs
          .map(d => ({id: d.id, ...(d.data() as any)}))
-         .filter((e: any) => e.category === 'Expense' || 0);
+         .filter((e: any) => e.category === 'Expense');
        
        expData.sort((a: any, b: any) => (b.date || 0) - (a.date || 0));
        setExpenses(expData);
@@ -120,6 +147,7 @@ export function Expenses() {
         user
       }).catch(() => {});
 
+      toast.success("Expense recorded successfully! / خرچہ محفوظ ہو گیا");
       setIsAdding(false);
       setNewExpense({
         date: format(new Date(), 'yyyy-MM-dd'),
@@ -128,20 +156,135 @@ export function Expenses() {
         amount: '',
         paidByVendorId: ''
       });
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      alert('Error adding expense');
+      toast.error('Error adding expense: ' + (err?.message || ''));
     }
   };
 
-  const handleDelete = async (id: string) => {
-    if (window.confirm('Are you sure you want to delete this expense?')) {
+  const confirmDeleteExpense = async () => {
+    if (!deleteExpenseItem || isDeleting) return;
+    setIsDeleting(true);
+    const target = deleteExpenseItem;
+    const id = target.id;
+    try {
+      // 1. Delete main expense entry from ledger
+      await deleteDoc(doc(db, 'ledger', id));
+
+      // 2. If this expense was paid by a vendor, check if there was a matching vendor IN entry
       try {
-        await deleteDoc(doc(db, 'ledger', id));
-      } catch (err) {
-        console.error(err);
-        alert('Error deleting');
+        const vendorMatchingDesc = `Paid for Expense (${target.reference}): ${target.description?.replace(/^Paid via .*? - .*?: /, '')}`;
+        const qLinked = query(
+          collection(db, 'ledger'),
+          where('branchId', '==', target.branchId || activeBranchId),
+          where('category', '==', 'Vendor Receipt'),
+          where('type', '==', 'IN')
+        );
+        const linkedSnap = await safeGetDocs(qLinked);
+        for (const lDoc of linkedSnap.docs) {
+          const lData = lDoc.data();
+          if (
+            Math.abs(Number(lData.amount) - Number(target.amount)) < 0.01 &&
+            (lData.description === vendorMatchingDesc || (target.reference && lData.reference?.includes(target.reference)))
+          ) {
+            await deleteDoc(doc(db, 'ledger', lDoc.id));
+            break;
+          }
+        }
+      } catch (linkedErr) {
+        console.warn("Could not clean up linked vendor entry:", linkedErr);
       }
+
+      // Optimistic update so it immediately vanishes from screen
+      setExpenses(prev => prev.filter(e => e.id !== id));
+
+      recordActivityLog({
+        action: 'Delete Expense',
+        category: 'Expenses',
+        details: `Deleted expense "${target.reference || 'General'}" - PKR ${Number(target.amount || 0).toLocaleString()} (${target.description || 'No description'})`,
+        metadata: {
+          expenseId: id,
+          amount: Number(target.amount),
+          reference: target.reference,
+          branchId: target.branchId || activeBranchId
+        },
+        branchId: target.branchId || activeBranchId,
+        user
+      }).catch(() => {});
+
+      toast.success("Expense deleted successfully! / خرچہ ڈیلیٹ ہو گیا");
+      setDeleteExpenseItem(null);
+    } catch (err: any) {
+      console.error("Failed to delete expense:", err);
+      toast.error("Failed to delete expense: " + (err.message || 'Unknown error'));
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
+  const handleOpenEdit = (expense: any) => {
+    setEditExpenseItem(expense);
+    const dStr = expense.date ? safeFormat(expense.date, 'yyyy-MM-dd') : format(new Date(), 'yyyy-MM-dd');
+    setEditForm({
+      date: dStr,
+      account: expense.reference || '',
+      description: expense.description || '',
+      amount: String(expense.amount || '')
+    });
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editExpenseItem || isEditing) return;
+    if (!editForm.amount || Number(editForm.amount) <= 0) {
+      toast.error("Please enter a valid amount");
+      return;
+    }
+    setIsEditing(true);
+    const target = editExpenseItem;
+    try {
+      const [py, pm, pd] = editForm.date.split('-');
+      const newTimestamp = new Date(Number(py), Number(pm) - 1, Number(pd), 12, 0, 0).getTime();
+      const newAmt = Number(editForm.amount);
+      const newRef = editForm.account.trim() || 'General';
+      const newDesc = editForm.description.trim() || newRef;
+
+      await updateDoc(doc(db, 'ledger', target.id), {
+        date: newTimestamp,
+        reference: newRef,
+        description: newDesc,
+        amount: newAmt
+      });
+
+      setExpenses(prev => prev.map(item => item.id === target.id ? {
+        ...item,
+        date: newTimestamp,
+        reference: newRef,
+        description: newDesc,
+        amount: newAmt
+      } : item));
+
+      recordActivityLog({
+        action: 'Update Expense',
+        category: 'Expenses',
+        details: `Updated expense "${newRef}" - PKR ${newAmt.toLocaleString()} (${newDesc})`,
+        metadata: {
+          expenseId: target.id,
+          amount: newAmt,
+          account: newRef,
+          branchId: target.branchId || activeBranchId
+        },
+        branchId: target.branchId || activeBranchId,
+        user
+      }).catch(() => {});
+
+      toast.success("Expense updated successfully! / خرچہ تبدیل ہو گیا");
+      setEditExpenseItem(null);
+    } catch (err: any) {
+      console.error("Failed to update expense:", err);
+      toast.error("Failed to update expense: " + (err.message || 'Unknown error'));
+    } finally {
+      setIsEditing(false);
     }
   };
 
@@ -153,14 +296,12 @@ export function Expenses() {
     let matchesDate = true;
     const expDate = e.date ? new Date(e.date).getTime() : 0;
     if (startDate) {
-      const sDate = new Date(startDate);
-      sDate.setHours(0,0,0,0);
-      if (expDate < sDate.getTime()) matchesDate = false;
+      const sMs = parseLocalDateMs(startDate, false);
+      if (expDate < sMs) matchesDate = false;
     }
     if (endDate) {
-      const eDate = new Date(endDate);
-      eDate.setHours(23,59,59,999);
-      if (expDate > eDate.getTime()) matchesDate = false;
+      const eMs = parseLocalDateMs(endDate, true);
+      if (expDate > eMs) matchesDate = false;
     }
     
     return matchesAccount && matchesSearch && matchesDate;
@@ -368,18 +509,25 @@ export function Expenses() {
                       <td className="px-4 py-3 font-mono font-semibold text-rose-600 text-right">
                         {Number(expense.amount).toFixed(2)}
                       </td>
-                      <td className="px-4 py-3 print:hidden text-center flex justify-center space-x-2">
+                      <td className="px-4 py-3 print:hidden text-center flex justify-center space-x-1.5">
+                        <button 
+                          onClick={() => handleOpenEdit(expense)}
+                          className="p-1.5 text-slate-400 hover:text-sky-600 hover:bg-sky-50 dark:hover:bg-slate-800 rounded transition cursor-pointer"
+                          title="Edit Expense"
+                        >
+                          <Edit className="w-4 h-4" />
+                        </button>
                         <button 
                           onClick={() => setPrintExpense(expense)}
-                          className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded transition"
+                          className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-slate-800 rounded transition cursor-pointer"
                           title="Print Voucher"
                         >
                           <Printer className="w-4 h-4" />
                         </button>
                         <button 
-                          onClick={() => handleDelete(expense.id)}
-                          className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded transition"
-                          title="Delete"
+                          onClick={() => setDeleteExpenseItem(expense)}
+                          className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 rounded transition cursor-pointer"
+                          title="Delete Expense"
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
@@ -412,6 +560,165 @@ export function Expenses() {
       </div>
       <div className="mt-8 text-center text-xs font-bold text-black uppercase print:block hidden">
       </div>
+
+      {/* Delete Confirmation Modal */}
+      {deleteExpenseItem && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-md border border-slate-200 dark:border-slate-800 p-6 space-y-5 animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-start gap-4">
+              <div className="w-12 h-12 rounded-full bg-rose-100 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <Trash2 className="w-6 h-6" />
+              </div>
+              <div className="flex-1">
+                <h3 className="text-lg font-bold text-slate-800 dark:text-slate-100">
+                  Delete Expense? / خرچہ ڈیلیٹ کریں
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Are you sure you want to permanently delete this expense entry? This action cannot be undone.
+                </p>
+              </div>
+            </div>
+
+            {/* Expense details summary card */}
+            <div className="bg-slate-50 dark:bg-slate-800/60 rounded-xl p-3.5 border border-slate-200 dark:border-slate-700 space-y-2 text-xs">
+              <div className="flex justify-between">
+                <span className="text-slate-500">Account:</span>
+                <span className="font-semibold text-slate-800 dark:text-slate-100">{deleteExpenseItem.reference || 'General'}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Date:</span>
+                <span className="font-semibold text-slate-800 dark:text-slate-100">{safeFormat(deleteExpenseItem.date || 0, 'dd MMM yyyy')}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Description:</span>
+                <span className="font-semibold text-slate-700 dark:text-slate-200 text-right max-w-[200px] truncate">{deleteExpenseItem.description || '-'}</span>
+              </div>
+              <div className="flex justify-between border-t border-slate-200 dark:border-slate-700 pt-2 text-sm font-bold">
+                <span className="text-slate-700 dark:text-slate-300">Amount:</span>
+                <span className="text-rose-600 font-mono">PKR {Number(deleteExpenseItem.amount || 0).toLocaleString()}</span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => setDeleteExpenseItem(null)}
+                className="px-4 py-2 text-sm font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+              >
+                Cancel / منسوخ
+              </button>
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={confirmDeleteExpense}
+                className="px-4 py-2 text-sm font-bold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50 rounded-lg transition shadow-sm cursor-pointer flex items-center gap-1.5"
+              >
+                {isDeleting ? (
+                  <>
+                    <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                    <span>Deleting...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-4 h-4" />
+                    <span>Yes, Delete / ڈیلیٹ کریں</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Expense Modal */}
+      {editExpenseItem && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-lg border border-slate-200 dark:border-slate-800 p-6 space-y-4 animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <h3 className="text-base font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                <Edit className="w-4 h-4 text-sky-500" />
+                Edit Expense / خرچہ تبدیل کریں
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditExpenseItem(null)}
+                className="text-slate-400 hover:text-slate-600 p-1 rounded-lg"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveEdit} className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">Date</label>
+                <input
+                  type="date"
+                  required
+                  value={editForm.date}
+                  onChange={e => setEditForm({ ...editForm, date: e.target.value })}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-2 text-sm bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">Account Name (کھاتہ / نام)</label>
+                <input
+                  type="text"
+                  required
+                  value={editForm.account}
+                  onChange={e => setEditForm({ ...editForm, account: e.target.value })}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-2 text-sm bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100"
+                  list="expense-accounts"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">Description / تفصیل</label>
+                <input
+                  type="text"
+                  required
+                  value={editForm.description}
+                  onChange={e => setEditForm({ ...editForm, description: e.target.value })}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-2 text-sm bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">Amount (PKR) / رقم</label>
+                <input
+                  type="number"
+                  required
+                  min="0.01"
+                  step="any"
+                  value={editForm.amount}
+                  onChange={e => setEditForm({ ...editForm, amount: e.target.value })}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-2 text-sm font-semibold text-rose-600 bg-white dark:bg-slate-800"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={isEditing}
+                  onClick={() => setEditExpenseItem(null)}
+                  className="px-4 py-2 text-sm font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                >
+                  Cancel / منسوخ
+                </button>
+                <button
+                  type="submit"
+                  disabled={isEditing}
+                  className="px-4 py-2 text-sm font-bold text-white bg-sky-600 hover:bg-sky-700 disabled:opacity-50 rounded-lg transition shadow-sm cursor-pointer flex items-center gap-1.5"
+                >
+                  {isEditing ? 'Saving...' : 'Save Changes / محفوظ کریں'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Print Expense Modal */}
       {printExpense && (
         <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-50 flex items-center justify-center p-4 print:p-0 print:bg-white print:backdrop-blur-none">

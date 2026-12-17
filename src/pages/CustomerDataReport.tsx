@@ -1,9 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { useBranch } from '../context/BranchContext';
-import { collection, query, where, getDocs, Timestamp } from '../lib/customFirestore';
+import { collection, query, where } from '../lib/customFirestore';
 import { Search, Printer, Calendar as CalendarIcon, Users } from 'lucide-react';
-import { db } from '../lib/firebase';
+import { db, safeCollectionSnapshot } from '../lib/firebase';
 import { format, startOfMonth, endOfMonth, isValid } from 'date-fns';
+import { parseLocalDateMs, subscribeMidnightOrResume } from '../lib/utils';
 
 const safeFormat = (date: any, formatStr: string) => {
   if (!date) return '';
@@ -35,64 +36,70 @@ export function CustomerDataReport() {
     start: format(new Date(new Date().getFullYear(), 7, 1), 'yyyy-MM-dd'), // 7 is August (0-indexed)
     end: format(endOfMonth(new Date()), 'yyyy-MM-dd')
   });
-
-  const fetchCustomerData = async () => {
-    setIsLoading(true);
-    try {
-      const salesRef = collection(db, 'sales');
-      let q = query(salesRef);
-
-      const branchToUse = activeBranchId || (branches.length > 0 ? branches[0].id : '');
-      if (branchToUse) {
-        q = query(q, where('branchId', '==', branchToUse));
-      }
-
-      if (dateRange.start && dateRange.end) {
-        const start = new Date(dateRange.start);
-        start.setHours(0, 0, 0, 0);
-        const end = new Date(dateRange.end);
-        end.setHours(23, 59, 59, 999);
-        
-        q = query(
-          q,
-          where('date', '>=', start.getTime()),
-          where('date', '<=', end.getTime())
-        );
-      }
-
-      const snapshot = await getDocs(q);
-      const data: SaleCustomerData[] = [];
-
-      snapshot.forEach(doc => {
-        const d = doc.data();
-        
-        // Only include if they have some kind of customer detail entered
-        if (d.customerName || d.customerPhone || d.customerCity) {
-          data.push({
-            id: doc.id,
-            invoiceNo: d.invoiceNo || '',
-            date: d.date || (d.createdAt?.seconds ? d.createdAt.seconds * 1000 : Date.now()),
-            customerName: d.customerName || '',
-            customerPhone: d.customerPhone || '',
-            customerCity: d.customerCity || '',
-            branchId: d.branchId
-          });
-        }
-      });
-
-      // Sort by date descending
-      data.sort((a, b) => b.date - a.date);
-      setSalesData(data);
-    } catch (error) {
-      console.error('Error fetching customer data:', error);
-    } finally {
-      setIsLoading(false);
-    }
-  };
+  const monthEndRef = React.useRef(format(endOfMonth(new Date()), 'yyyy-MM-dd'));
 
   useEffect(() => {
-    fetchCustomerData();
-  }, [activeBranchId, dateRange]);
+    return subscribeMidnightOrResume(() => {
+      const curEnd = format(endOfMonth(new Date()), 'yyyy-MM-dd');
+      if (curEnd !== monthEndRef.current) {
+        const prevEnd = monthEndRef.current;
+        monthEndRef.current = curEnd;
+        setDateRange(prev => (prev.end === prevEnd ? { ...prev, end: curEnd } : prev));
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    setIsLoading(true);
+    const salesRef = collection(db, 'sales');
+    let q: any = query(salesRef);
+
+    const branchToUse = activeBranchId || (branches.length > 0 ? branches[0].id : '');
+    if (branchToUse) {
+      q = query(q, where('branchId', '==', branchToUse));
+    }
+
+    if (dateRange.start && dateRange.end) {
+      const startMs = parseLocalDateMs(dateRange.start, false);
+      const endMs = parseLocalDateMs(dateRange.end, true);
+
+      q = query(
+        q,
+        where('date', '>=', startMs),
+        where('date', '<=', endMs)
+      );
+    }
+
+    const unsub = safeCollectionSnapshot(
+      q,
+      (snapshot) => {
+        const data: SaleCustomerData[] = [];
+        snapshot.forEach((dSnap: any) => {
+          const d = dSnap.data();
+          if (d.customerName || d.customerPhone || d.customerCity) {
+            data.push({
+              id: dSnap.id,
+              invoiceNo: d.invoiceNo || '',
+              date: d.date || (d.createdAt?.seconds ? d.createdAt.seconds * 1000 : Date.now()),
+              customerName: d.customerName || '',
+              customerPhone: d.customerPhone || '',
+              customerCity: d.customerCity || '',
+              branchId: d.branchId,
+            });
+          }
+        });
+        data.sort((a, b) => b.date - a.date);
+        setSalesData(data);
+        setIsLoading(false);
+      },
+      (error) => {
+        console.error('Error fetching customer data:', error);
+        setIsLoading(false);
+      }
+    );
+
+    return () => unsub();
+  }, [activeBranchId, dateRange, branches]);
 
   const handlePrint = () => {
     const printContent = document.getElementById('customer-data-print');

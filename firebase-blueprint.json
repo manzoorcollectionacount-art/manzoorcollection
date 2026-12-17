@@ -33,6 +33,7 @@
         "branchId": { "type": "string" },
         "name": { "type": "string" },
         "sku": { "type": "string" },
+        "barcode": { "type": "string", "description": "Original manufacturer/suit barcode scanned on article." },
         "price": { "type": "number" },
         "cost": { "type": "number" },
         "stock": { "type": "number" },

@@ -1,8 +1,25 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, initializeAuth, setPersistence, browserSessionPersistence } from 'firebase/auth';
 import { getFirestore, onSnapshot, getDocs, collection, query, where, getDoc, doc } from '@firebase/firestore';
-import defaultFirebaseConfig from '../../firebase-applet-config.json';
-import { registerFirebaseRefs } from './customFirestore';
+import baseConfig from '../../firebase-applet-config.json';
+import {
+  registerFirebaseRefs,
+  onSnapshot as customOnSnapshot,
+  getDocs as customGetDocs,
+  getDoc as customGetDoc,
+} from './customFirestore';
+
+// Support Cloudflare / Vite environment variable overrides for custom Firebase projects
+export const defaultFirebaseConfig = {
+  projectId: (import.meta as any).env?.VITE_FIREBASE_PROJECT_ID || baseConfig.projectId,
+  appId: (import.meta as any).env?.VITE_FIREBASE_APP_ID || baseConfig.appId,
+  apiKey: (import.meta as any).env?.VITE_FIREBASE_API_KEY || baseConfig.apiKey,
+  authDomain: (import.meta as any).env?.VITE_FIREBASE_AUTH_DOMAIN || baseConfig.authDomain,
+  firestoreDatabaseId: (import.meta as any).env?.VITE_FIREBASE_DATABASE_ID || baseConfig.firestoreDatabaseId,
+  storageBucket: (import.meta as any).env?.VITE_FIREBASE_STORAGE_BUCKET || baseConfig.storageBucket,
+  messagingSenderId: (import.meta as any).env?.VITE_FIREBASE_MESSAGING_SENDER_ID || baseConfig.messagingSenderId,
+  measurementId: (import.meta as any).env?.VITE_FIREBASE_MEASUREMENT_ID || baseConfig.measurementId || ""
+};
 
 
 // Force clear old IndexedDB local persistence to fix cross-tab auto-login shifts
@@ -158,39 +175,25 @@ export function safeCollectionSnapshot(
   onNext: (snapshot: any) => void,
   onError?: (error: any) => void
 ) {
-  let unsubscribed = false;
-  let realUnsubscribe: (() => void) | null = null;
   const path = q?.path || (q?._query?.path?.segments?.join('/')) || 'unknown';
 
-  import('./customFirestore').then(({ onSnapshot: customOnSnapshot }) => {
-    if (unsubscribed) return;
-    realUnsubscribe = customOnSnapshot(q, onNext, (error: any) => {
-      if (error?.message?.includes('insufficient permissions')) {
-        handleFirestoreError(error, OperationType.GET, path);
-      }
-      const isExpectedAuthOrRateLimit =
-        error?.name === 'AuthSessionError' ||
-        error?.message?.includes('Authentication session') ||
-        error?.message?.includes('__cookie_check') ||
-        error?.message?.includes('429') ||
-        error?.message === 'Failed to fetch';
-
-      if (!isExpectedAuthOrRateLimit) {
-        console.warn("Collection snapshot notice:", error);
-        if (onError) onError(error);
-      }
-    });
-  }).catch(err => {
-    console.warn("Failed to load customFirestore for safeCollectionSnapshot:", err);
-    if (onError) onError(err);
-  });
-
-  return () => {
-    unsubscribed = true;
-    if (realUnsubscribe) {
-      realUnsubscribe();
+  return customOnSnapshot(q, onNext, (error: any) => {
+    if (error?.message?.includes('insufficient permissions')) {
+      handleFirestoreError(error, OperationType.GET, path);
     }
-  };
+    const isExpectedAuthOrRateLimit =
+      error?.name === 'AuthSessionError' ||
+      error?.message?.includes('Authentication session') ||
+      error?.message?.includes('__cookie_check') ||
+      error?.message?.includes('429') ||
+      error?.message === 'Failed to fetch' ||
+      error?.message === 'Load failed';
+
+    if (!isExpectedAuthOrRateLimit) {
+      console.warn("Collection snapshot notice:", error);
+      if (onError) onError(error);
+    }
+  });
 }
 
 export function safeDocSnapshot(
@@ -198,47 +201,37 @@ export function safeDocSnapshot(
   onNext: (snapshot: any) => void,
   onError?: (error: any) => void
 ) {
-  let unsubscribed = false;
-  let realUnsubscribe: (() => void) | null = null;
   const path = docRef?.path || 'unknown';
 
-  import('./customFirestore').then(({ onSnapshot: customOnSnapshot }) => {
-    if (unsubscribed) return;
-    realUnsubscribe = customOnSnapshot(docRef, onNext, (error: any) => {
-      if (error?.message?.includes('insufficient permissions')) {
-        handleFirestoreError(error, OperationType.GET, path);
-      }
-      const isExpectedAuthOrRateLimit =
-        error?.name === 'AuthSessionError' ||
-        error?.message?.includes('Authentication session') ||
-        error?.message?.includes('__cookie_check') ||
-        error?.message?.includes('429') ||
-        error?.message === 'Failed to fetch';
-
-      if (!isExpectedAuthOrRateLimit) {
-        console.warn("Doc snapshot notice:", error);
-        if (onError) onError(error);
-      }
-    });
-  }).catch(err => {
-    console.warn("Failed to load customFirestore for safeDocSnapshot:", err);
-    if (onError) onError(err);
-  });
-
-  return () => {
-    unsubscribed = true;
-    if (realUnsubscribe) {
-      realUnsubscribe();
+  return customOnSnapshot(docRef, onNext, (error: any) => {
+    if (error?.message?.includes('insufficient permissions')) {
+      handleFirestoreError(error, OperationType.GET, path);
     }
-  };
+    const isExpectedAuthOrRateLimit =
+      error?.name === 'AuthSessionError' ||
+      error?.message?.includes('Authentication session') ||
+      error?.message?.includes('__cookie_check') ||
+      error?.message?.includes('429') ||
+      error?.message === 'Failed to fetch' ||
+      error?.message === 'Load failed';
+
+    if (!isExpectedAuthOrRateLimit) {
+      console.warn("Doc snapshot notice:", error);
+      if (onError) onError(error);
+    }
+  });
 }
 
-export async function safeGetDocs(q: any) {
+export async function safeGetDocs(q: any, retries = 2) {
   const path = q?.path || (q?._query?.path?.segments?.join('/')) || 'unknown';
   try {
-    const { getDocs: customGetDocs } = await import('./customFirestore');
     return await customGetDocs(q);
   } catch (error: any) {
+    const isTransient = error?.name === 'TypeError' || error?.message?.includes('Failed to fetch') || error?.message?.includes('Load failed') || error?.message?.includes('NetworkError');
+    if (isTransient && retries > 0) {
+      await new Promise(r => setTimeout(r, 400));
+      return safeGetDocs(q, retries - 1);
+    }
     if (error?.message?.includes('insufficient permissions')) {
       handleFirestoreError(error, OperationType.GET, path);
     }
@@ -246,12 +239,16 @@ export async function safeGetDocs(q: any) {
   }
 }
 
-export async function safeGetDoc(docRef: any) {
+export async function safeGetDoc(docRef: any, retries = 2) {
   const path = docRef?.path || 'unknown';
   try {
-    const { getDoc: customGetDoc } = await import('./customFirestore');
     return await customGetDoc(docRef);
   } catch (error: any) {
+    const isTransient = error?.name === 'TypeError' || error?.message?.includes('Failed to fetch') || error?.message?.includes('Load failed') || error?.message?.includes('NetworkError');
+    if (isTransient && retries > 0) {
+      await new Promise(r => setTimeout(r, 400));
+      return safeGetDoc(docRef, retries - 1);
+    }
     if (error?.message?.includes('insufficient permissions')) {
       handleFirestoreError(error, OperationType.GET, path);
     }

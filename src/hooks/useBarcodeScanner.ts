@@ -34,7 +34,7 @@ export function useBarcodeScanner({ onScan }: UseBarcodeScannerOptions) {
 
     if (e.key === 'Enter') {
       if (keys.current.length > 0) {
-        const barcode = keys.current.join('');
+        const barcode = keys.current.join('').trim();
         
         if (barcode.length >= 3) {
           onScan(barcode);
@@ -55,7 +55,7 @@ export function useBarcodeScanner({ onScan }: UseBarcodeScannerOptions) {
       
       timeout.current = setTimeout(() => {
         keys.current = [];
-      }, 30); // 30ms is usually fast enough to filter human typing vs barcode scanner
+      }, 80); // 80ms accommodates both USB and Bluetooth hardware barcode scanners reliably
     }
   }, [onScan]);
 
