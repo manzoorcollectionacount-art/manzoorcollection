@@ -7,7 +7,7 @@ import { Lock, Mail, ArrowRight } from 'lucide-react';
 import { motion } from 'motion/react';
 import { InstallPWA } from '../components/InstallPWA';
 import { MCLogo } from '../components/MCLogo';
-import { apiFetch } from '../lib/apiUrl';
+import { apiFetch, setMemoryAccessToken } from '../lib/apiUrl';
 
 import bgImage from '../assets/images/unstitched_suits_bg_1794990856397.jpg';
 
@@ -67,6 +67,9 @@ export function Login() {
       body: JSON.stringify({ email: trimmedEmail, password: rawPassword }),
     });
     if (res?.user) {
+      if (res?.token) {
+        setMemoryAccessToken(res.token);
+      }
       loginOfflineUser(res.user);
       try {
         const { recordActivityLog } = await import('../lib/activityLogger');
@@ -97,61 +100,41 @@ export function Login() {
         if (loggedInOffline) return;
       }
 
-      // Step 1: Detect branch configuration for this email
+      // Step 1: Detect branch configuration for this email (no unauthenticated /api/db queries)
       let branchConfigToUse = null;
-      
-      // If it's the known super admin email, skip lookup to save quota and go directly to main
-      if (trimmedEmail !== 'admin@manzoor.com' && trimmedEmail !== 'mainbranch@manzoor.com') {
+
+      if (
+        trimmedEmail !== 'admin@manzoor.com' &&
+        trimmedEmail !== 'mainbranch@manzoor.com' &&
+        trimmedEmail !== 'clintkarachi@gmail.com'
+      ) {
         try {
-          const { collection, query, where, doc } = await import('../lib/customFirestore');
-          const { mainDb, safeGetDocs, safeGetDoc } = await import('../lib/firebase');
-          
-          const branchConfigsFallback = await import('../lib/branch-configs.json').then(m => m.default || m);
-          
-          const usersRef = collection(mainDb, 'users');
-          const q = query(usersRef, where('email', '==', trimmedEmail));
-          const querySnap = await safeGetDocs(q);
-          
-          if (!querySnap.empty) {
-            const userDoc = querySnap.docs[0].data() as any;
-            const branchId = userDoc.branchId;
-            if (branchId && branchId !== 'main') {
-              if (branchConfigsFallback && branchConfigsFallback[branchId]) {
-                branchConfigToUse = branchConfigsFallback[branchId];
-              } else {
-                const branchDocRef = doc(mainDb, 'branches', branchId);
-                const branchDocSnap = await safeGetDoc(branchDocRef);
-                if (branchDocSnap.exists()) {
-                  const branchData = branchDocSnap.data() as any;
-                  if (branchData.firebaseConfig) {
-                    branchConfigToUse = branchData.firebaseConfig;
-                  }
-                }
-              }
-            }
-          } else {
-            const fallbackBranchId = Object.keys(branchConfigsFallback || {}).find(bId => {
-              const cfg = branchConfigsFallback[bId];
-              return cfg && cfg.adminEmail === trimmedEmail;
-            });
-            if (fallbackBranchId) {
-              branchConfigToUse = branchConfigsFallback[fallbackBranchId];
-            }
+          const branchRes = await apiFetch(
+            '/api/auth/branch-config',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ email: trimmedEmail }),
+            },
+            0
+          );
+          if (branchRes?.firebaseConfig) {
+            branchConfigToUse = branchRes.firebaseConfig;
           }
-        } catch (dbErr) {
-          console.error("Failed to query mainDb during login. Falling back to local configs.", dbErr);
+        } catch {
+          // Fallback to bundled branch-configs.json when server is unreachable
           try {
-            const branchConfigsFallback = await import('../lib/branch-configs.json').then(m => m.default || m);
-            const fallbackBranchId = Object.keys(branchConfigsFallback || {}).find(bId => {
+            const branchConfigsFallback = await import('../lib/branch-configs.json').then(
+              (m) => m.default || m
+            );
+            const fallbackBranchId = Object.keys(branchConfigsFallback || {}).find((bId) => {
               const cfg = branchConfigsFallback[bId];
-              return cfg && cfg.adminEmail === trimmedEmail;
+              return cfg && String(cfg.adminEmail || '').trim().toLowerCase() === trimmedEmail;
             });
             if (fallbackBranchId) {
               branchConfigToUse = branchConfigsFallback[fallbackBranchId];
             }
-          } catch (jsonErr) {
-            console.error("Fallback json parse failed", jsonErr);
-          }
+          } catch {}
         }
       }
 
@@ -161,7 +144,48 @@ export function Login() {
         firebase.switchFirebaseProject(branchConfigToUse);
 
         await setPersistence(firebase.auth, browserSessionPersistence);
-        const userCred = await signInWithEmailAndPassword(firebase.auth, email, password);
+        const userCred = await signInWithEmailAndPassword(firebase.auth, trimmedEmail, password);
+
+        let firebaseIdToken = '';
+        try {
+          firebaseIdToken = await userCred.user.getIdToken();
+          if (firebaseIdToken) {
+            setMemoryAccessToken(firebaseIdToken);
+            const sessionRes = await apiFetch('/api/auth/firebase-session', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${firebaseIdToken}`,
+              },
+              body: JSON.stringify({ idToken: firebaseIdToken }),
+            });
+            if (sessionRes?.token) {
+              setMemoryAccessToken(sessionRes.token);
+            }
+            if (sessionRes?.user) {
+              try {
+                localStorage.setItem(
+                  `appUser_${userCred.user.uid}`,
+                  JSON.stringify(sessionRes.user)
+                );
+              } catch {}
+            }
+          }
+        } catch (sessionErr: any) {
+          const msg = String(sessionErr?.message || '');
+          const isExplicitBackendRejection =
+            msg.includes('status 403') ||
+            msg.includes('status 401') ||
+            msg.includes('status 429');
+          if (isExplicitBackendRejection) {
+            await firebase.auth.signOut().catch(() => {});
+            setMemoryAccessToken(null);
+            const authErr = new Error(msg) as any;
+            authErr.isBackendSessionError = true;
+            throw authErr;
+          }
+          console.warn('Backend session exchange notice:', sessionErr);
+        }
 
         // Cache offline password hash in MSSQL/Postgres so future offline logins work
         apiFetch('/api/auth/offline-set-password', {
@@ -172,6 +196,7 @@ export function Login() {
             password,
             uid: userCred.user.uid,
             name: userCred.user.displayName || trimmedEmail.split('@')[0],
+            ...(firebaseIdToken ? { firebaseIdToken } : {}),
           }),
         }).catch(() => {});
 
@@ -192,6 +217,9 @@ export function Login() {
         window.location.href = '/';
         return;
       } catch (firebaseErr: any) {
+        if (firebaseErr?.isBackendSessionError) {
+          throw firebaseErr;
+        }
         // Fallback to local database login (covers offline shops & offline-created accounts)
         try {
           const loggedInOffline = await attemptOfflineDbLogin(trimmedEmail, password);
@@ -200,7 +228,10 @@ export function Login() {
           if (firebaseErr?.code === 'auth/network-request-failed') {
             throw offlineErr;
           }
-          throw offlineErr?.message ? offlineErr : firebaseErr;
+          if (String(offlineErr?.message || '').includes('status 500') && !String(firebaseErr?.code || '').startsWith('auth/')) {
+            throw offlineErr;
+          }
+          throw firebaseErr;
         }
         throw firebaseErr;
       }

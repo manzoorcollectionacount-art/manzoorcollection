@@ -8,6 +8,7 @@ import {
   setDoc,
 } from '../lib/customFirestore';
 import { setStorageUserScope } from '../lib/offlineStorage';
+import { apiFetch, hasMemoryAccessToken, registerAuthRefresher, setMemoryAccessToken } from '../lib/apiUrl';
 import toast from 'react-hot-toast';
 import { auth, db, mainAuth, mainDb, safeDocSnapshot } from '../lib/firebase';
 
@@ -82,9 +83,83 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sessionStorage.removeItem('demo_app_user');
     } catch {}
 
+    registerAuthRefresher(async () => {
+      try {
+        const currentFbUser = auth.currentUser;
+        if (currentFbUser && typeof currentFbUser.getIdToken === 'function') {
+          const freshIdToken = await currentFbUser.getIdToken(true);
+          if (freshIdToken) {
+            const sessionRes = await apiFetch(
+              '/api/auth/firebase-session',
+              {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${freshIdToken}`,
+                },
+                body: JSON.stringify({ idToken: freshIdToken }),
+              },
+              0
+            );
+            if (sessionRes?.token) {
+              setMemoryAccessToken(sessionRes.token);
+              return true;
+            }
+          }
+        }
+        const meRes = await apiFetch('/api/auth/me', {}, 0);
+        if (meRes?.token) {
+          setMemoryAccessToken(meRes.token);
+          return true;
+        }
+      } catch {}
+      return false;
+    });
+
+    const handleUnrecoverableUnauthorized = () => {
+      if (!active) return;
+      // Only sign out if there is no active offline mode and token truly cleared/failed
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      sessionStorage.removeItem('offline_app_user');
+      setMemoryAccessToken(null);
+      setUser(null);
+      setFirebaseUser(null);
+      setLoading(false);
+    };
+    window.addEventListener('mc-unauthorized', handleUnrecoverableUnauthorized);
+
     const bootstrapSessionUser = async (parsed: AppUser) => {
       const scopeKey = buildScopeKey(parsed);
       setStorageUserScope(scopeKey);
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+        try {
+          const res = await apiFetch('/api/auth/me', {}, 0);
+          if (res?.token && active) {
+            setMemoryAccessToken(res.token);
+          }
+        } catch (err: any) {
+          // If server rejects with 401 and we have no valid stored token, clear stale offline session
+          if (String(err?.message || '').includes('status 401') || !hasMemoryAccessToken()) {
+            sessionStorage.removeItem('offline_app_user');
+            setMemoryAccessToken(null);
+            if (active) {
+              setUser(null);
+              setFirebaseUser(null);
+              setLoading(false);
+            }
+            return;
+          }
+        }
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine !== false && !hasMemoryAccessToken()) {
+        sessionStorage.removeItem('offline_app_user');
+        if (active) {
+          setUser(null);
+          setFirebaseUser(null);
+          setLoading(false);
+        }
+        return;
+      }
       await hydrateMemoryFromIndexedDB(scopeKey);
       if (!active) return;
       setUser(parsed);
@@ -107,9 +182,35 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       try {
         const parsed = JSON.parse(savedOfflineUser);
         bootstrapSessionUser(parsed);
-        return () => { active = false; };
+        return () => {
+          active = false;
+          registerAuthRefresher(null);
+          window.removeEventListener('mc-unauthorized', handleUnrecoverableUnauthorized);
+        };
       } catch (e) {}
     }
+
+    const exchangeFirebaseSession = async (fUser: FirebaseUser, forceRefresh = false) => {
+      const idToken = await fUser.getIdToken(forceRefresh);
+      if (!idToken || !active) return null;
+      setMemoryAccessToken(idToken);
+      const sessionRes = await apiFetch(
+        '/api/auth/firebase-session',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({ idToken }),
+        },
+        1
+      );
+      if (sessionRes?.token && active) {
+        setMemoryAccessToken(sessionRes.token);
+      }
+      return (sessionRes?.user as AppUser) || null;
+    };
 
     let unsubDoc: (() => void) | null = null;
     const unsubscribe = onAuthStateChanged(auth, async (fUser) => {
@@ -122,14 +223,61 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       setFirebaseUser(fUser);
       if (fUser) {
+        let sessionUserFromServer: AppUser | null = null;
+        try {
+          try {
+            sessionUserFromServer = await exchangeFirebaseSession(fUser, false);
+          } catch (firstErr: any) {
+            const firstMsg = String(firstErr?.message || '');
+            if (firstMsg.includes('status 401')) {
+              // Retry once with force-refreshed Firebase ID token
+              sessionUserFromServer = await exchangeFirebaseSession(fUser, true);
+            } else {
+              throw firstErr;
+            }
+          }
+        } catch (sessionErr: any) {
+          const msg = String(sessionErr?.message || '');
+          const isExplicitReject = msg.includes('status 403') || msg.includes('status 401');
+          if (isExplicitReject && active) {
+            setMemoryAccessToken(null);
+            toast.error(msg.replace(/^Request failed with status \d+:\s*/, ''));
+            signOut(auth).catch(() => {});
+            setUser(null);
+            setFirebaseUser(null);
+            setLoading(false);
+            return;
+          }
+          console.warn('Firebase backend session exchange notice:', sessionErr);
+        }
+        if (!active) return;
         let snapshotResolved = false;
         const isSuperAdminEmail = fUser.email === 'admin@manzoor.com' || fUser.email === 'clintkarachi@gmail.com' || fUser.email === 'mainbranch@manzoor.com';
         const cachedUser = localStorage.getItem(`appUser_${fUser.uid}`);
-        let initialTenantId = 'CzUMfpmdGJWpFhJYaFdjRBGI1vH3';
-        let initialBranchId: string | null = null;
-        let initialRole: string | undefined = isSuperAdminEmail ? 'super_admin' : undefined;
+        let initialTenantId = sessionUserFromServer?.tenantId || 'CzUMfpmdGJWpFhJYaFdjRBGI1vH3';
+        let initialBranchId: string | null = sessionUserFromServer?.branchId ?? null;
+        let initialRole: string | undefined = isSuperAdminEmail ? 'super_admin' : sessionUserFromServer?.role;
 
-        if (cachedUser) {
+        if (sessionUserFromServer) {
+          if (isSuperAdminEmail) {
+            sessionUserFromServer.role = 'super_admin';
+          }
+          try {
+            localStorage.setItem(`appUser_${fUser.uid}`, JSON.stringify(sessionUserFromServer));
+          } catch {}
+          const scopeKey = buildScopeKey({ uid: fUser.uid, tenantId: initialTenantId });
+          setStorageUserScope(scopeKey);
+          await hydrateMemoryFromIndexedDB(scopeKey);
+          if (!active) return;
+          setUser(sessionUserFromServer);
+          setLoading(false);
+          initializeBrowserCacheForUser({
+            scopeKey,
+            branchId: getInitialBranchHint({ branchId: initialBranchId }),
+            tenantId: initialTenantId,
+            role: initialRole,
+          }).catch(() => {});
+        } else if (cachedUser) {
           try {
             const parsedUser = JSON.parse(cachedUser);
             if (isSuperAdminEmail) {
@@ -250,6 +398,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     return () => {
       active = false;
+      registerAuthRefresher(null);
+      window.removeEventListener('mc-unauthorized', handleUnrecoverableUnauthorized);
       if (unsubDoc) unsubDoc();
       unsubscribe();
     };
@@ -279,6 +429,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       localStorage.removeItem('lastActiveBranchId');
     } catch {}
 
+    setMemoryAccessToken(null);
+    apiFetch('/api/auth/logout', { method: 'POST' }, 0).catch(() => {});
     setUser(null);
     setFirebaseUser(null);
 

@@ -1,6 +1,16 @@
 import pg from 'pg';
-import sql from 'mssql';
+import type sqlTypes from 'mssql';
 import { EventEmitter } from 'events';
+
+type SqlModule = typeof import('mssql');
+let cachedSqlDriver: SqlModule | null = null;
+async function getSqlDriver(): Promise<SqlModule> {
+  if (!cachedSqlDriver) {
+    const mod = await import('mssql');
+    cachedSqlDriver = (mod as any).default || mod;
+  }
+  return cachedSqlDriver!;
+}
 
 const syncEventBus = new EventEmitter();
 syncEventBus.setMaxListeners(500);
@@ -164,6 +174,7 @@ function safeParseJson(raw: any): any {
 // ============================================================================
 let pgPool: pg.Pool | null = null;
 const verifiedPgTables = new Set<string>();
+const inFlightPgTables = new Map<string, Promise<void>>();
 
 function getPgPool(): pg.Pool {
   if (!pgPool) {
@@ -173,25 +184,29 @@ function getPgPool(): pg.Pool {
       process.env.POSTGRES_URL ||
       process.env.DATABASE_URL_UNPOOLED;
 
-    if (!rawUrl) {
+    if (!rawUrl || !rawUrl.trim()) {
       throw new Error(
-        'Database connection string is missing! Set MSSQL_SERVER / MSSQL_DATABASE for offline MSSQL, or DATABASE_URL for PostgreSQL.'
+        'Database connection string is missing! Set DATABASE_URL for PostgreSQL (or MSSQL_SERVER / MSSQL_DATABASE for offline MSSQL).'
       );
     }
 
     const connectionString = rawUrl.trim().replace(/^['"]|['"]$/g, '');
     const disableSsl = process.env.PG_SSL === 'false' || connectionString.includes('sslmode=disable');
+    const isServerless = Boolean(
+      process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NETLIFY
+    );
 
     pgPool = new pg.Pool({
       connectionString,
       ...(disableSsl ? {} : { ssl: { rejectUnauthorized: false } }),
-      max: 10,
-      idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 10000,
+      max: isServerless ? 5 : 10,
+      idleTimeoutMillis: isServerless ? 10000 : 30000,
+      connectionTimeoutMillis: 8000,
     });
 
     pgPool.on('error', (err) => {
       console.error('Unexpected PostgreSQL client error in connection pool:', err);
+      pgPool = null;
     });
   }
   return pgPool;
@@ -200,32 +215,44 @@ function getPgPool(): pg.Pool {
 async function ensurePgTable(pool: pg.Pool, colName: string) {
   if (verifiedPgTables.has(colName)) return;
   await ensurePgSyncTables(pool);
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS "${colName}" (
-      id TEXT PRIMARY KEY,
-      data JSONB NOT NULL
+  if (verifiedPgTables.has(colName)) return;
+
+  const existing = inFlightPgTables.get(colName);
+  if (existing) return existing;
+
+  const p = (async () => {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS "${colName}" (
+        id TEXT PRIMARY KEY,
+        data JSONB NOT NULL
+      );
+    `);
+    await pool.query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_trigger t
+          JOIN pg_class c ON c.oid = t.tgrelid
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public' AND c.relname = '${colName}' AND t.tgname = 'trg_mc_sync'
+        ) THEN
+          EXECUTE 'CREATE TRIGGER trg_mc_sync AFTER INSERT OR UPDATE OR DELETE ON "${colName}" FOR EACH ROW EXECUTE FUNCTION _mc_sync_trigger()';
+        END IF;
+      END $$;
+    `);
+    await pool.query(
+      `INSERT INTO "_sync_meta" (collection_name, version, updated_at)
+       VALUES ($1, 1, $2)
+       ON CONFLICT (collection_name) DO NOTHING;`,
+      [colName, Date.now()]
     );
-  `);
-  await pool.query(`
-    DO $$
-    BEGIN
-      IF NOT EXISTS (
-        SELECT 1 FROM pg_trigger t
-        JOIN pg_class c ON c.oid = t.tgrelid
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = 'public' AND c.relname = '${colName}' AND t.tgname = 'trg_mc_sync'
-      ) THEN
-        EXECUTE 'CREATE TRIGGER trg_mc_sync AFTER INSERT OR UPDATE OR DELETE ON "${colName}" FOR EACH ROW EXECUTE FUNCTION _mc_sync_trigger()';
-      END IF;
-    END $$;
-  `);
-  await pool.query(
-    `INSERT INTO "_sync_meta" (collection_name, version, updated_at)
-     VALUES ($1, 1, $2)
-     ON CONFLICT (collection_name) DO NOTHING;`,
-    [colName, Date.now()]
-  );
-  verifiedPgTables.add(colName);
+    verifiedPgTables.add(colName);
+  })().finally(() => {
+    inFlightPgTables.delete(colName);
+  });
+
+  inFlightPgTables.set(colName, p);
+  return p;
 }
 
 let pgSyncTablesVerified = false;
@@ -238,6 +265,29 @@ async function ensurePgSyncTables(pool: pg.Pool) {
 
   pgSyncInitPromise = (async () => {
     try {
+      // Fast 1-query check for already-initialized databases (eliminates 48+ round-trips on serverless cold starts)
+      const fastCheck = await pool.query(
+        `SELECT
+           to_regclass('public."_sync_meta"') IS NOT NULL AS has_meta,
+           to_regclass('public."_sync_deltas"') IS NOT NULL AS has_deltas,
+           ARRAY(
+             SELECT tablename FROM pg_tables
+             WHERE schemaname = 'public' AND tablename = ANY($1)
+           ) AS existing_tables;`,
+        [[...ALLOWED_COLLECTIONS]]
+      );
+      const checkRow = fastCheck.rows[0];
+      if (checkRow?.has_meta && checkRow?.has_deltas) {
+        for (const tbl of checkRow.existing_tables || []) {
+          const tblName = String(tbl);
+          if (isAllowedCollection(tblName)) {
+            verifiedPgTables.add(tblName);
+          }
+        }
+        pgSyncTablesVerified = true;
+        return;
+      }
+
       await pool.query(`
         CREATE TABLE IF NOT EXISTS "_sync_meta" (
           collection_name TEXT PRIMARY KEY,
@@ -429,10 +479,10 @@ async function recordPgSyncDeltas(
 // ============================================================================
 // MICROSOFT SQL SERVER ENGINE (Offline Windows / LAN / SQLEXPRESS)
 // ============================================================================
-let mssqlPoolPromise: Promise<sql.ConnectionPool> | null = null;
+let mssqlPoolPromise: Promise<sqlTypes.ConnectionPool> | null = null;
 const verifiedMssqlTables = new Set<string>();
 
-function buildMssqlConfig(databaseOverride?: string): sql.config | string {
+function buildMssqlConfig(databaseOverride?: string): sqlTypes.config | string {
   const connStr = process.env.MSSQL_CONNECTION_STRING?.trim();
   if (connStr && !databaseOverride) {
     return connStr;
@@ -447,7 +497,7 @@ function buildMssqlConfig(databaseOverride?: string): sql.config | string {
   const encrypt = process.env.MSSQL_ENCRYPT === 'true';
   const trustServerCertificate = process.env.MSSQL_TRUST_CERT !== 'false';
 
-  const cfg: sql.config = {
+  const cfg: sqlTypes.config = {
     server,
     database,
     user,
@@ -474,7 +524,8 @@ function buildMssqlConfig(databaseOverride?: string): sql.config | string {
   return cfg;
 }
 
-async function getMssqlPool(): Promise<sql.ConnectionPool> {
+async function getMssqlPool(): Promise<sqlTypes.ConnectionPool> {
+  const sql = await getSqlDriver();
   if (!mssqlPoolPromise) {
     mssqlPoolPromise = (async () => {
       const targetDb = (process.env.MSSQL_DATABASE || 'ManzoorCollectionPOS').trim();
@@ -482,10 +533,10 @@ async function getMssqlPool(): Promise<sql.ConnectionPool> {
       const hasRawConnStr = Boolean(process.env.MSSQL_CONNECTION_STRING?.trim());
 
       if (autoCreate && !hasRawConnStr && targetDb) {
-        let masterPool: sql.ConnectionPool | null = null;
+        let masterPool: sqlTypes.ConnectionPool | null = null;
         try {
           const masterCfg = buildMssqlConfig('master');
-          masterPool = await new sql.ConnectionPool(masterCfg as sql.config).connect();
+          masterPool = await new sql.ConnectionPool(masterCfg as sqlTypes.config).connect();
           const safeDbName = targetDb.replace(/[^a-zA-Z0-9_-]/g, '');
           if (safeDbName) {
             const req = masterPool.request();
@@ -526,7 +577,7 @@ async function getMssqlPool(): Promise<sql.ConnectionPool> {
   return mssqlPoolPromise;
 }
 
-async function ensureMssqlTable(pool: sql.ConnectionPool, colName: string) {
+async function ensureMssqlTable(pool: sqlTypes.ConnectionPool, colName: string) {
   if (verifiedMssqlTables.has(colName)) return;
   await pool.request().query(`
     IF OBJECT_ID(N'dbo.[${colName}]', N'U') IS NULL
@@ -542,7 +593,7 @@ async function ensureMssqlTable(pool: sql.ConnectionPool, colName: string) {
 }
 
 let mssqlSyncTablesVerified = false;
-async function ensureMssqlSyncTables(pool: sql.ConnectionPool) {
+async function ensureMssqlSyncTables(pool: sqlTypes.ConnectionPool) {
   if (mssqlSyncTablesVerified) return;
   await pool.request().query(`
     IF OBJECT_ID(N'dbo.[_sync_meta]', N'U') IS NULL
@@ -570,9 +621,10 @@ async function ensureMssqlSyncTables(pool: sql.ConnectionPool) {
 }
 
 async function recordMssqlSyncDeltas(
-  poolOrTx: sql.ConnectionPool | sql.Transaction,
+  poolOrTx: sqlTypes.ConnectionPool | sqlTypes.Transaction,
   ops: Array<{ collection: string; docId: string; op: 'upsert' | 'delete'; data?: any }>
 ): Promise<{ versions: Record<string, number>; prevVersions: Record<string, number> }> {
+  const sql = await getSqlDriver();
   const versions: Record<string, number> = {};
   const prevVersions: Record<string, number> = {};
   if (!ops || ops.length === 0) return { versions, prevVersions };
@@ -648,6 +700,7 @@ export async function dbGetDoc(colName: string, id: string): Promise<{ id: strin
   const dialect = getActiveDbDialect();
 
   if (dialect === 'mssql') {
+    const sql = await getSqlDriver();
     const pool = await getMssqlPool();
     await ensureMssqlTable(pool, colName);
     const req = pool.request();
@@ -686,6 +739,7 @@ export async function dbQueryDocs(
   const dialect = getActiveDbDialect();
 
   if (dialect === 'mssql') {
+    const sql = await getSqlDriver();
     const pool = await getMssqlPool();
     await ensureMssqlTable(pool, colName);
 
@@ -869,6 +923,7 @@ export async function dbGetSyncVersions(collections?: string[]): Promise<Record<
   if (targetCols.length === 0) return versions;
 
   if (dialect === 'mssql') {
+    const sql = await getSqlDriver();
     const pool = await getMssqlPool();
     await ensureMssqlSyncTables(pool);
     const req = pool.request();
@@ -912,6 +967,7 @@ export async function dbGetSyncDeltas(
   const since = Math.max(0, Number(sinceVersion) || 0);
 
   if (dialect === 'mssql') {
+    const sql = await getSqlDriver();
     const pool = await getMssqlPool();
     await ensureMssqlSyncTables(pool);
 
@@ -920,7 +976,10 @@ export async function dbGetSyncDeltas(
     const metaRes = await metaReq.query(`SELECT [version] FROM [dbo].[_sync_meta] WHERE [collection_name] = @col;`);
     const currentVersion = Number(metaRes.recordset?.[0]?.version || 0);
 
-    if (currentVersion <= since) {
+    if (currentVersion < since) {
+      return { version: currentVersion, fullSyncRequired: true, changes: [] };
+    }
+    if (currentVersion === since) {
       return { version: currentVersion, fullSyncRequired: false, changes: [] };
     }
 
@@ -961,7 +1020,10 @@ export async function dbGetSyncDeltas(
   const metaRes = await pool.query(`SELECT version FROM "_sync_meta" WHERE collection_name = $1;`, [colName]);
   const currentVersion = Number(metaRes.rows[0]?.version || 0);
 
-  if (currentVersion <= since) {
+  if (currentVersion < since) {
+    return { version: currentVersion, fullSyncRequired: true, changes: [] };
+  }
+  if (currentVersion === since) {
     return { version: currentVersion, fullSyncRequired: false, changes: [] };
   }
 
@@ -1013,6 +1075,7 @@ export async function dbAddDocWithMeta(
   const dialect = getActiveDbDialect();
 
   if (dialect === 'mssql') {
+    const sql = await getSqlDriver();
     const pool = await getMssqlPool();
     await ensureMssqlTable(pool, colName);
     await ensureMssqlSyncTables(pool);
@@ -1054,12 +1117,13 @@ export async function dbAddDocWithMeta(
 }
 
 async function mssqlUpsertRow(
-  tx: sql.Transaction,
+  tx: sqlTypes.Transaction,
   colName: string,
   id: string,
   data: any,
   merge?: boolean
 ): Promise<{ id: string; data: any }> {
+  const sql = await getSqlDriver();
   const req = new sql.Request(tx);
   req.input('id', sql.NVarChar(255), String(id));
   const existing = await req.query(`SELECT TOP (1) [data] FROM [dbo].[${colName}] WITH (UPDLOCK, HOLDLOCK) WHERE [id] = @id;`);
@@ -1083,11 +1147,12 @@ async function mssqlUpsertRow(
 }
 
 async function mssqlUpdateRow(
-  tx: sql.Transaction,
+  tx: sqlTypes.Transaction,
   colName: string,
   id: string,
   data: any
 ): Promise<{ id: string; data: any } | null> {
+  const sql = await getSqlDriver();
   const req = new sql.Request(tx);
   req.input('id', sql.NVarChar(255), String(id));
   const existing = await req.query(`
@@ -1117,6 +1182,7 @@ export async function dbSetDoc(
   const dialect = getActiveDbDialect();
 
   if (dialect === 'mssql') {
+    const sql = await getSqlDriver();
     const pool = await getMssqlPool();
     await ensureMssqlTable(pool, colName);
     await ensureMssqlSyncTables(pool);
@@ -1179,6 +1245,7 @@ export async function dbUpdateDoc(
   const dialect = getActiveDbDialect();
 
   if (dialect === 'mssql') {
+    const sql = await getSqlDriver();
     const pool = await getMssqlPool();
     await ensureMssqlTable(pool, colName);
     await ensureMssqlSyncTables(pool);
@@ -1244,6 +1311,7 @@ export async function dbDeleteDoc(
   const dialect = getActiveDbDialect();
 
   if (dialect === 'mssql') {
+    const sql = await getSqlDriver();
     const pool = await getMssqlPool();
     await ensureMssqlTable(pool, colName);
     await ensureMssqlSyncTables(pool);
@@ -1306,6 +1374,7 @@ export async function dbBatchUpsert(
   const dialect = getActiveDbDialect();
 
   if (dialect === 'mssql') {
+    const sql = await getSqlDriver();
     const pool = await getMssqlPool();
     await ensureMssqlSyncTables(pool);
     const uniqueCols = Array.from(new Set(records.map((r) => r.collection)));
@@ -1372,6 +1441,7 @@ export async function dbBatchMigrate(
   const dialect = getActiveDbDialect();
 
   if (dialect === 'mssql') {
+    const sql = await getSqlDriver();
     const pool = await getMssqlPool();
     await ensureMssqlSyncTables(pool);
     const uniqueCols = Array.from(new Set(records.map((r) => r.collection)));
@@ -1465,6 +1535,7 @@ export async function dbBatchTransaction(
   const dialect = getActiveDbDialect();
 
   if (dialect === 'mssql') {
+    const sql = await getSqlDriver();
     const pool = await getMssqlPool();
     await ensureMssqlSyncTables(pool);
     const uniqueCols = Array.from(new Set(writes.map((w) => w.collection)));
@@ -1583,6 +1654,7 @@ export async function dbPreviewNextInvoice(
   const dialect = getActiveDbDialect();
 
   if (dialect === 'mssql') {
+    const sql = await getSqlDriver();
     const pool = await getMssqlPool();
     await ensureMssqlTable(pool, 'counters');
     await ensureMssqlTable(pool, 'sales');
@@ -1692,6 +1764,7 @@ export async function dbAllocateNextInvoice(
   const dialect = getActiveDbDialect();
 
   if (dialect === 'mssql') {
+    const sql = await getSqlDriver();
     const pool = await getMssqlPool();
     await ensureMssqlTable(pool, 'counters');
     await ensureMssqlTable(pool, 'sales');

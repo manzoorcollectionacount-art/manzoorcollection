@@ -166,6 +166,7 @@ export function Dashboard() {
   };
 
   useEffect(() => {
+    if (!user) return;
     setLoading(true);
     setError(null);
     // Don't clear states immediately to avoid flickering "empty" states if data comes back fast
@@ -202,6 +203,7 @@ export function Dashboard() {
     
     const unsubSales = safeCollectionSnapshot(qSales, (snap) => {
       setSales(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) })));
+      setError(null);
       salesLoaded = true;
       checkAllLoaded();
     }, (err) => {
@@ -276,6 +278,7 @@ export function Dashboard() {
 
     const unsubInv = safeCollectionSnapshot(qInv, (snap) => {
       setInventory(snap.docs.map(d => ({ id: d.id, ...(d.data() as any) })));
+      setError(null);
       invLoaded = true;
       checkAllLoaded();
     }, (err) => {

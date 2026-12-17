@@ -5,19 +5,78 @@ export class AuthSessionError extends Error {
   }
 }
 
-// Keep session bearer token strictly in JavaScript memory (never in localStorage/sessionStorage)
-let inMemoryAccessToken: string | null = null;
+const SESSION_TOKEN_STORAGE_KEY = 'mc_session_token';
+
+function readStoredSessionToken(): string | null {
+  if (typeof sessionStorage === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(SESSION_TOKEN_STORAGE_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+// Keep session bearer token in JS memory + tab-scoped sessionStorage (zero URL or localStorage exposure)
+let inMemoryAccessToken: string | null = readStoredSessionToken();
+const tokenReadyListeners = new Set<() => void>();
+let authRefresherFn: (() => Promise<boolean>) | null = null;
+let inFlightAuthRefresh: Promise<boolean> | null = null;
+
+export function registerTokenReadyListener(listener: () => void): () => void {
+  tokenReadyListeners.add(listener);
+  return () => {
+    tokenReadyListeners.delete(listener);
+  };
+}
+
+export function registerAuthRefresher(fn: (() => Promise<boolean>) | null): void {
+  authRefresherFn = fn;
+}
+
+export async function attemptAuthSessionRecovery(): Promise<boolean> {
+  if (!authRefresherFn) return false;
+  if (!inFlightAuthRefresh) {
+    inFlightAuthRefresh = authRefresherFn()
+      .catch(() => false)
+      .finally(() => {
+        inFlightAuthRefresh = null;
+      });
+  }
+  return inFlightAuthRefresh;
+}
 
 export function setMemoryAccessToken(token: string | null): void {
-  inMemoryAccessToken = token && token.trim() ? token.trim() : null;
+  const clean = token && token.trim() ? token.trim() : null;
+  const changed = clean !== inMemoryAccessToken;
+  inMemoryAccessToken = clean;
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      if (clean) {
+        sessionStorage.setItem(SESSION_TOKEN_STORAGE_KEY, clean);
+      } else {
+        sessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+      }
+    } catch {}
+  }
+  if (clean && changed) {
+    tokenReadyListeners.forEach((cb) => {
+      try {
+        cb();
+      } catch {}
+    });
+  }
 }
 
 export function getMemoryAccessToken(): string | null {
+  if (!inMemoryAccessToken) {
+    inMemoryAccessToken = readStoredSessionToken();
+  }
   return inMemoryAccessToken;
 }
 
 export function hasMemoryAccessToken(): boolean {
-  return Boolean(inMemoryAccessToken);
+  return Boolean(getMemoryAccessToken());
 }
 
 export function getApiUrl(path: string): string {
@@ -42,18 +101,24 @@ export function getApiUrl(path: string): string {
   return `${defaultBackendUrl}${cleanPath}`;
 }
 
-export async function apiFetch(path: string, options: RequestInit = {}, retries = 3): Promise<any> {
+async function apiFetchInternal(
+  path: string,
+  options: RequestInit = {},
+  retries = 3,
+  authRecoveredOnce = false
+): Promise<any> {
   const url = getApiUrl(path);
   const callerHeaders: Record<string, string> = {
     ...((options.headers as Record<string, string>) || {}),
   };
 
+  const activeToken = getMemoryAccessToken();
   if (
-    inMemoryAccessToken &&
+    activeToken &&
     !callerHeaders['Authorization'] &&
     !callerHeaders['authorization']
   ) {
-    callerHeaders['Authorization'] = `Bearer ${inMemoryAccessToken}`;
+    callerHeaders['Authorization'] = `Bearer ${activeToken}`;
   }
 
   const finalOptions: RequestInit = {
@@ -71,9 +136,21 @@ export async function apiFetch(path: string, options: RequestInit = {}, retries 
     const res = await fetch(url, finalOptions);
 
     if (!res.ok) {
+      // Automatically attempt silent session/Firebase ID token refresh once on 401
+      const canRecover401 =
+        res.status === 401 &&
+        !authRecoveredOnce &&
+        (!path.startsWith('/api/auth/') || path === '/api/auth/sse-ticket');
+      if (canRecover401) {
+        const recovered = await attemptAuthSessionRecovery();
+        if (recovered) {
+          return apiFetchInternal(path, options, retries, true);
+        }
+      }
+
       if ((res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) && retries > 0) {
         await new Promise((r) => setTimeout(r, 500 * (4 - retries)));
-        return apiFetch(path, options, retries - 1);
+        return apiFetchInternal(path, options, retries - 1, authRecoveredOnce);
       }
       let errorText = '';
       try {
@@ -85,7 +162,7 @@ export async function apiFetch(path: string, options: RequestInit = {}, retries 
       if (errorText.includes('__cookie_check.html') || errorText.includes('<!doctype html>')) {
         if (retries > 0) {
           await new Promise((r) => setTimeout(r, 800));
-          return apiFetch(path, options, retries - 1);
+          return apiFetchInternal(path, options, retries - 1, authRecoveredOnce);
         }
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('ais-auth-session-required'));
@@ -97,7 +174,7 @@ export async function apiFetch(path: string, options: RequestInit = {}, retries 
         throw new AuthSessionError(msg);
       }
 
-      if (res.status === 401 && !path.startsWith('/api/auth/')) {
+      if (res.status === 401 && (!path.startsWith('/api/auth/') || path === '/api/auth/sse-ticket')) {
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('mc-unauthorized'));
         }
@@ -106,7 +183,16 @@ export async function apiFetch(path: string, options: RequestInit = {}, retries 
       let cleanMessage = errorText;
       try {
         const parsedErr = JSON.parse(errorText);
-        if (parsedErr?.error) cleanMessage = parsedErr.error;
+        const rawErr = parsedErr?.error ?? parsedErr?.message;
+        if (typeof rawErr === 'string' && rawErr.trim()) {
+          cleanMessage = rawErr;
+        } else if (rawErr && typeof rawErr === 'object') {
+          cleanMessage =
+            (typeof rawErr.message === 'string' && rawErr.message) ||
+            (typeof rawErr.error === 'string' && rawErr.error) ||
+            (typeof rawErr.code === 'string' ? `Error ${rawErr.code}` : '') ||
+            JSON.stringify(rawErr);
+        }
       } catch {}
 
       throw new Error(`Request failed with status ${res.status}: ${cleanMessage}`);
@@ -120,7 +206,7 @@ export async function apiFetch(path: string, options: RequestInit = {}, retries 
       if (text.includes('__cookie_check.html') || text.includes('<!doctype html>')) {
         if (retries > 0) {
           await new Promise((r) => setTimeout(r, 800));
-          return apiFetch(path, options, retries - 1);
+          return apiFetchInternal(path, options, retries - 1, authRecoveredOnce);
         }
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('ais-auth-session-required'));
@@ -146,8 +232,12 @@ export async function apiFetch(path: string, options: RequestInit = {}, retries 
 
     if (isTransient && retries > 0) {
       await new Promise((r) => setTimeout(r, 450 * (4 - retries)));
-      return apiFetch(path, options, retries - 1);
+      return apiFetchInternal(path, options, retries - 1, authRecoveredOnce);
     }
     throw err;
   }
+}
+
+export async function apiFetch(path: string, options: RequestInit = {}, retries = 3): Promise<any> {
+  return apiFetchInternal(path, options, retries, false);
 }

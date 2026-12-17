@@ -1,4 +1,4 @@
-import { apiFetch, getApiUrl, hasMemoryAccessToken } from './apiUrl';
+import { apiFetch, getApiUrl, hasMemoryAccessToken, registerTokenReadyListener } from './apiUrl';
 import {
   applyDeltasLocally,
   clearLocalCacheStores,
@@ -788,18 +788,19 @@ async function applyServerDeltaForCollection(
           ? res.changes
           : [];
 
-        if (res?.fullSyncRequired || (newVersion > cursorSince && changes.length === 0)) {
+        if (res?.fullSyncRequired || newVersion < cursorSince || (newVersion > cursorSince && changes.length === 0)) {
           await runFullCollectionRefresh(collectionName);
           collectionLastCheckedMap.set(collectionName, nowTs);
-          if (newVersion > (collectionVersionMap.get(collectionName) || 0)) {
-            collectionVersionMap.set(collectionName, newVersion);
+          collectionVersionMap.set(collectionName, newVersion);
+          for (const [k, meta] of scopeMetaMap.entries()) {
+            if (meta.collection === collectionName) {
+              scopeMetaMap.set(k, { ...meta, version: newVersion, lastCheckedAt: nowTs, lastSyncedAt: nowTs });
+            }
           }
           anyChanged = true;
         } else if (changes.length === 0) {
           collectionLastCheckedMap.set(collectionName, nowTs);
-          if (newVersion >= (collectionVersionMap.get(collectionName) || 0)) {
-            collectionVersionMap.set(collectionName, newVersion);
-          }
+          collectionVersionMap.set(collectionName, newVersion);
           touchScopesCheckedLocally([{ collection: collectionName, version: newVersion }]).catch(() => {});
         } else {
           const docMap = getOrCreateCollectionMap(collectionName);
@@ -1840,6 +1841,7 @@ function startGlobalSyncCoordinator() {
 
   const runPeriodicCheck = async (options?: { forceAllActive?: boolean; minFocusElapsedMs?: number }) => {
     if (activeListeners.size === 0) return;
+    if (!hasMemoryAccessToken()) return;
     if (typeof document !== 'undefined' && document.hidden) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
 
@@ -1928,6 +1930,13 @@ function startGlobalSyncCoordinator() {
     lastUserActivityAt = Date.now();
     connectRealtimeEvents();
     runPeriodicCheck({ forceAllActive: true, minFocusElapsedMs: 400 });
+  });
+
+  registerTokenReadyListener(() => {
+    if (activeListeners.size > 0) {
+      connectRealtimeEvents();
+      forceSyncActiveCollections().catch(() => {});
+    }
   });
 }
 

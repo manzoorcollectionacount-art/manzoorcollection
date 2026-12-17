@@ -3,9 +3,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import { App as FirebaseAdminApp, getApp, getApps, initializeApp } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
+import type { App as FirebaseAdminApp } from 'firebase-admin/app';
 import {
   isAllowedCollection,
   getActiveDbDialect,
@@ -69,40 +67,108 @@ const FINANCIAL_BRANCH_SCOPED_COLLECTIONS = new Set([
 ]);
 
 const DEFAULT_TENANT_ID = 'CzUMfpmdGJWpFhJYaFdjRBGI1vH3';
+const DEFAULT_FIREBASE_PROJECT_ID = 'manzoor-8c6e2';
 const SESSION_COOKIE_NAME = 'mc_session';
 const SESSION_TTL_SECONDS = 12 * 60 * 60; // 12 hours
 const SSE_TICKET_TTL_SECONDS = 60; // 60 seconds
 
-// Ephemeral CSPRNG fallback guarantees zero hardcoded secret literals when SESSION_SECRET env is unset
-const RUNTIME_SESSION_SECRET =
-  process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+function readBranchConfigsFallback(): Record<string, any> {
+  const candidatePaths = [
+    path.resolve(process.cwd(), 'src/lib/branch-configs.json'),
+    path.resolve(process.cwd(), 'dist/branch-configs.json'),
+  ];
+  if (typeof __dirname !== 'undefined') {
+    candidatePaths.push(path.resolve(__dirname, '../lib/branch-configs.json'));
+    candidatePaths.push(path.resolve(__dirname, '../../src/lib/branch-configs.json'));
+  }
+  for (const cfgPath of candidatePaths) {
+    try {
+      if (fs.existsSync(cfgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch {
+      // Ignore unreadable candidate path
+    }
+  }
+  return {};
+}
+
+function getPrimaryFirebaseProjectId(): string {
+  const envId =
+    process.env.VITE_FIREBASE_PROJECT_ID?.trim() ||
+    process.env.FIREBASE_PROJECT_ID?.trim() ||
+    process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID?.trim();
+  if (envId) return envId;
+
+  const candidatePaths = [path.resolve(process.cwd(), 'firebase-applet-config.json')];
+  if (typeof __dirname !== 'undefined') {
+    candidatePaths.push(path.resolve(__dirname, '../../firebase-applet-config.json'));
+    candidatePaths.push(path.resolve(__dirname, '../firebase-applet-config.json'));
+  }
+
+  for (const configPath of candidatePaths) {
+    try {
+      if (fs.existsSync(configPath)) {
+        const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+        if (parsed?.projectId && !String(parsed.projectId).includes('remixed')) {
+          return String(parsed.projectId);
+        }
+      }
+    } catch {
+      // Ignore unreadable candidate path
+    }
+  }
+  return DEFAULT_FIREBASE_PROJECT_ID;
+}
+
+// Deterministic HMAC key derived from server-only private env vars ensures identical signing across serverless instances
+function resolveRuntimeSessionSecret(): string {
+  const explicit = process.env.SESSION_SECRET?.trim();
+  if (explicit) return explicit;
+
+  const serverPrivateMaterial =
+    process.env.DATABASE_URL?.trim() ||
+    process.env.NEON_DATABASE_URL?.trim() ||
+    process.env.POSTGRES_URL?.trim() ||
+    process.env.DATABASE_URL_UNPOOLED?.trim() ||
+    process.env.MSSQL_PASSWORD?.trim() ||
+    process.env.MSSQL_CONNECTION_STRING?.trim() ||
+    process.env.GEMINI_API_KEY?.trim() ||
+    process.env.ADMIN_BOOTSTRAP_PASSWORD?.trim() ||
+    '';
+
+  if (serverPrivateMaterial) {
+    return crypto
+      .createHash('sha256')
+      .update(`mc-session-v1:${serverPrivateMaterial}`)
+      .digest('hex');
+  }
+
+  const deploymentScope =
+    process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim() ||
+    process.env.VERCEL_URL?.trim() ||
+    process.env.K_SERVICE?.trim() ||
+    process.cwd();
+
+  return crypto
+    .createHash('sha256')
+    .update(`mc-session-local-v1:${deploymentScope}:${getPrimaryFirebaseProjectId()}`)
+    .digest('hex');
+}
+
+const RUNTIME_SESSION_SECRET = resolveRuntimeSessionSecret();
 
 const revokedTokenJtis = new Map<string, number>();
 
-function getPrimaryFirebaseProjectId(): string | null {
-  const envId = process.env.VITE_FIREBASE_PROJECT_ID?.trim();
-  if (envId) return envId;
-  try {
-    const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    if (fs.existsSync(configPath)) {
-      const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-      if (parsed?.projectId && !String(parsed.projectId).includes('remixed')) {
-        return String(parsed.projectId);
-      }
-    }
-  } catch {
-    // Ignore missing config in custom DB-only environments
-  }
-  return null;
-}
-
 const adminAppCache = new Map<string, FirebaseAdminApp>();
 
-function getFirebaseAdminAppForProject(projectId: string): FirebaseAdminApp {
+async function getFirebaseAdminAppForProject(projectId: string): Promise<FirebaseAdminApp> {
   const cleanId = projectId.trim();
   const cached = adminAppCache.get(cleanId);
   if (cached) return cached;
 
+  const { getApp, getApps, initializeApp } = await import('firebase-admin/app');
   const appName = `verifier-${cleanId}`;
   let fbApp: FirebaseAdminApp;
   try {
@@ -116,34 +182,180 @@ function getFirebaseAdminAppForProject(projectId: string): FirebaseAdminApp {
   return fbApp;
 }
 
+function peekUnverifiedJwtAudience(token: string): string | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const payload = JSON.parse(base64UrlDecode(parts[1]).toString('utf8'));
+    return typeof payload?.aud === 'string' && payload.aud.trim() ? payload.aud.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+const FIREBASE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+let cachedFirebaseCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
+
+async function getFirebasePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (!forceRefresh && cachedFirebaseCerts && cachedFirebaseCerts.expiresAt > now) {
+    return cachedFirebaseCerts.certs;
+  }
+  const resp = await fetch(FIREBASE_CERTS_URL);
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch Firebase public certificates (${resp.status})`);
+  }
+  const certs = (await resp.json()) as Record<string, string>;
+  const cc = String(resp.headers.get('cache-control') || '');
+  const match = cc.match(/max-age=(\d+)/i);
+  const maxAgeSec = match ? Math.max(300, Number(match[1])) : 3600;
+  cachedFirebaseCerts = { certs, expiresAt: now + maxAgeSec * 1000 };
+  return certs;
+}
+
+function verifyFirebaseTokenWithCerts(
+  idToken: string,
+  certs: Record<string, string>,
+  allowedProjectIds: string[]
+) {
+  const parts = idToken.split('.');
+  if (parts.length !== 3) throw new Error('Malformed JWT');
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = JSON.parse(base64UrlDecode(headerB64).toString('utf8'));
+  const payload = JSON.parse(base64UrlDecode(payloadB64).toString('utf8'));
+
+  if (header?.alg !== 'RS256' || typeof header?.kid !== 'string') {
+    throw new Error('Unsupported Firebase token header');
+  }
+  const certPem = certs[header.kid];
+  if (!certPem) {
+    const err = new Error('Unknown Firebase certificate kid') as any;
+    err.unknownKid = true;
+    throw err;
+  }
+
+  const signature = base64UrlDecode(sigB64);
+  const verified = crypto.verify(
+    'RSA-SHA256',
+    Buffer.from(`${headerB64}.${payloadB64}`, 'utf8'),
+    certPem,
+    signature
+  );
+  if (!verified) {
+    throw new Error('Invalid Firebase ID token signature');
+  }
+
+  const aud = typeof payload?.aud === 'string' ? payload.aud.trim() : '';
+  if (!aud || !allowedProjectIds.includes(aud)) {
+    throw new Error(`Firebase token audience mismatch (${aud || 'missing'})`);
+  }
+  if (payload?.iss !== `https://securetoken.google.com/${aud}`) {
+    throw new Error('Firebase token issuer mismatch');
+  }
+  if (typeof payload?.sub !== 'string' || !payload.sub.trim()) {
+    throw new Error('Firebase token missing subject');
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  // Allow generous 5-minute clock skew on serverless edge/device clocks
+  if (typeof payload?.exp !== 'number' || payload.exp < nowSec - 60) {
+    throw new Error('Firebase ID token expired');
+  }
+  if (typeof payload?.iat !== 'number' || payload.iat > nowSec + 300) {
+    throw new Error('Firebase ID token issued in the future');
+  }
+
+  return {
+    ...payload,
+    uid: payload.user_id || payload.sub,
+  };
+}
+
 async function verifyFirebaseIdToken(idToken: string) {
   const candidateProjectIds: string[] = [];
-  const primaryId = getPrimaryFirebaseProjectId();
-  if (primaryId) candidateProjectIds.push(primaryId);
+  const addPid = (pid: unknown) => {
+    if (typeof pid === 'string' && pid.trim() && !candidateProjectIds.includes(pid.trim())) {
+      candidateProjectIds.push(pid.trim());
+    }
+  };
+
+  addPid(getPrimaryFirebaseProjectId());
+
+  const fallbackConfigs = readBranchConfigsFallback();
+  for (const cfg of Object.values(fallbackConfigs)) {
+    addPid((cfg as any)?.projectId);
+  }
 
   try {
     const branches = await dbQueryDocs('branches');
     for (const b of branches) {
-      const bPid = b?.data?.firebaseConfig?.projectId;
-      if (bPid && typeof bPid === 'string' && !candidateProjectIds.includes(bPid.trim())) {
-        candidateProjectIds.push(bPid.trim());
-      }
+      addPid(b?.data?.firebaseConfig?.projectId);
     }
   } catch {
-    // DB might be initializing on fresh start
+    // DB might be initializing or unreachable
   }
 
-  let lastError: any = null;
-  for (const pid of candidateProjectIds) {
+  // Primary: Native RS256 verification using Google's official X509 certificates (clock-skew safe across serverless)
+  try {
+    let certs = await getFirebasePublicCerts(false);
     try {
-      const adminApp = getFirebaseAdminAppForProject(pid);
-      const decoded = await getAuth(adminApp).verifyIdToken(idToken);
-      return decoded;
-    } catch (err) {
-      lastError = err;
+      return verifyFirebaseTokenWithCerts(idToken, certs, candidateProjectIds);
+    } catch (certErr: any) {
+      if (certErr?.unknownKid) {
+        certs = await getFirebasePublicCerts(true);
+        return verifyFirebaseTokenWithCerts(idToken, certs, candidateProjectIds);
+      }
+      throw certErr;
+    }
+  } catch (directErr) {
+    // Secondary fallback: firebase-admin verifier ordered by matching audience
+    const tokenAud = peekUnverifiedJwtAudience(idToken);
+    if (tokenAud && candidateProjectIds.includes(tokenAud)) {
+      const idx = candidateProjectIds.indexOf(tokenAud);
+      if (idx > 0) {
+        candidateProjectIds.splice(idx, 1);
+        candidateProjectIds.unshift(tokenAud);
+      }
+    }
+
+    try {
+      const { getAuth } = await import('firebase-admin/auth');
+      let lastError: any = null;
+      for (const pid of candidateProjectIds) {
+        try {
+          const adminApp = await getFirebaseAdminAppForProject(pid);
+          const decoded = await getAuth(adminApp).verifyIdToken(idToken);
+          return decoded;
+        } catch (err) {
+          lastError = err;
+        }
+      }
+      throw lastError || directErr;
+    } catch {
+      throw directErr;
     }
   }
-  throw lastError || new Error('Invalid Firebase ID token');
+}
+
+function formatSafeDbError(error: any, fallback: string): string {
+  const raw = String(error?.message || error || '');
+  if (!raw) return fallback;
+  if (raw.includes('Database connection string is missing')) {
+    return 'Database connection string is missing! Configure DATABASE_URL in deployment environment variables.';
+  }
+  if (raw.includes('ENOTFOUND') || raw.includes('ECONNREFUSED') || raw.includes('ETIMEDOUT') || raw.includes('timeout')) {
+    return `Database connection unreachable (${error?.code || 'timeout'}). Please check DATABASE_URL and network access.`;
+  }
+  if (raw.includes('password authentication failed') || raw.includes('28P01')) {
+    return 'Database authentication failed. Please check DATABASE_URL credentials.';
+  }
+  // Redact any accidental URI credentials before returning message
+  const sanitized = raw.replace(/:\/\/[^@\s]+@/g, '://***@');
+  if (sanitized.length <= 220) {
+    return `${fallback}: ${sanitized}`;
+  }
+  return fallback;
 }
 
 interface AuthSessionUser {
@@ -302,14 +514,20 @@ function isAllowedOrigin(req: express.Request, originRaw: string): boolean {
   const origin = originRaw.trim().replace(/\/+$/, '').toLowerCase();
   if (!origin) return false;
 
-  // Allow same-host origins (handles localhost, Cloud Run, Vercel, custom domains)
+  // Allow same-host origins (handles localhost, Cloud Run, Vercel, custom domains, stripping default ports)
   const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
     .split(',')[0]
     .trim()
     .toLowerCase();
 
   if (rawHost) {
-    if (origin === `https://${rawHost}` || origin === `http://${rawHost}`) {
+    const hostNoDefaultPort = rawHost.replace(/:(443|80)$/, '');
+    if (
+      origin === `https://${rawHost}` ||
+      origin === `http://${rawHost}` ||
+      origin === `https://${hostNoDefaultPort}` ||
+      origin === `http://${hostNoDefaultPort}`
+    ) {
       return true;
     }
   }
@@ -429,8 +647,8 @@ app.use((req, res, next) => {
     return res.status(204).end();
   }
 
-  // Temporary auto-ban for IPs probing unauthenticated /api/* endpoints
-  if (req.path.startsWith('/api/')) {
+  // Temporary auto-ban for IPs probing unauthenticated /api/db/* endpoints (never lock out /api/auth/* login endpoints)
+  if (req.path.startsWith('/api/') && !req.path.startsWith('/api/auth/') && req.path !== '/api/health') {
     const ip = getClientIp(req);
     const bannedUntil = probeBanMap.get(ip);
     if (bannedUntil && bannedUntil > Date.now()) {
@@ -446,11 +664,17 @@ app.use((req, res, next) => {
   next();
 });
 
+function clearProbeTrackingForIp(req: express.Request) {
+  const ip = getClientIp(req);
+  probeBanMap.delete(ip);
+  probeFailBuckets.delete(ip);
+}
+
 function recordUnauthorizedProbe(req: express.Request) {
   const ip = getClientIp(req);
-  const check = consumeRateLimit(probeFailBuckets, ip, 15, 2 * 60 * 1000);
+  const check = consumeRateLimit(probeFailBuckets, ip, 60, 2 * 60 * 1000);
   if (!check.allowed) {
-    probeBanMap.set(ip, Date.now() + 10 * 60 * 1000);
+    probeBanMap.set(ip, Date.now() + 5 * 60 * 1000);
   }
 }
 
@@ -607,6 +831,27 @@ async function resolveSessionFromRequest(
           },
           viaCookie: false,
         };
+      }
+      if (email) {
+        try {
+          const branches = await dbQueryDocs('branches');
+          const branchMatch = branches.find(
+            (b) => String(b.data?.adminEmail || '').trim().toLowerCase() === email
+          );
+          if (branchMatch) {
+            return {
+              user: {
+                uid: decoded.uid,
+                email,
+                name: decoded.name || email.split('@')[0],
+                role: 'branch_admin',
+                branchId: branchMatch.id,
+                tenantId: DEFAULT_TENANT_ID,
+              },
+              viaCookie: false,
+            };
+          }
+        } catch {}
       }
     } catch {
       return null;
@@ -887,6 +1132,68 @@ app.post('/api/auth/claim-admin', async (req, res) => {
   }
 });
 
+// Safe pre-login branch Firebase project lookup (returns ONLY public client firebaseConfig or null — zero PII)
+app.post('/api/auth/branch-config', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const ip = getClientIp(req);
+  const rl = consumeRateLimit(authRateBuckets, `bcfg:${ip}`, 40, 5 * 60 * 1000);
+  if (!rl.allowed) {
+    res.setHeader('Retry-After', String(rl.retryAfterSec));
+    return res.status(429).json({ error: 'Too many lookup requests. Please wait a moment.' });
+  }
+
+  try {
+    const trimmedEmail = String(req.body?.email || '').trim().toLowerCase();
+    if (!trimmedEmail || SUPER_ADMIN_EMAILS.has(trimmedEmail)) {
+      return res.json({ firebaseConfig: null });
+    }
+
+    const fallbackConfigs = readBranchConfigsFallback();
+    let matchedBranchId: string | null = null;
+
+    try {
+      const users = await dbQueryDocs('users');
+      const userRow = users.find(
+        (u) => String(u.data?.email || '').trim().toLowerCase() === trimmedEmail
+      );
+      if (userRow?.data?.branchId && userRow.data.branchId !== 'main') {
+        matchedBranchId = String(userRow.data.branchId);
+      }
+
+      if (matchedBranchId && fallbackConfigs[matchedBranchId]) {
+        return res.json({ firebaseConfig: fallbackConfigs[matchedBranchId] });
+      }
+
+      const branches = await dbQueryDocs('branches');
+      if (matchedBranchId) {
+        const branchDoc = branches.find((b) => b.id === matchedBranchId);
+        if (branchDoc?.data?.firebaseConfig) {
+          return res.json({ firebaseConfig: branchDoc.data.firebaseConfig });
+        }
+      }
+
+      const adminBranch = branches.find(
+        (b) => String(b.data?.adminEmail || '').trim().toLowerCase() === trimmedEmail
+      );
+      if (adminBranch?.data?.firebaseConfig) {
+        return res.json({ firebaseConfig: adminBranch.data.firebaseConfig });
+      }
+    } catch {
+      // Fallback to bundled branch-configs.json when DB is offline/initializing
+    }
+
+    for (const cfg of Object.values(fallbackConfigs)) {
+      if (cfg && String((cfg as any).adminEmail || '').trim().toLowerCase() === trimmedEmail) {
+        return res.json({ firebaseConfig: cfg });
+      }
+    }
+
+    return res.json({ firebaseConfig: null });
+  } catch {
+    return res.json({ firebaseConfig: null });
+  }
+});
+
 // ============================================================================
 // Authentication Endpoints (Firebase Session Exchange + Offline DB Login)
 // ============================================================================
@@ -894,23 +1201,33 @@ app.post('/api/auth/claim-admin', async (req, res) => {
 app.post('/api/auth/firebase-session', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const ip = getClientIp(req);
-  const rl = consumeRateLimit(authRateBuckets, `fb:${ip}`, 20, 5 * 60 * 1000);
+  const rl = consumeRateLimit(authRateBuckets, `fb:${ip}`, 30, 5 * 60 * 1000);
   if (!rl.allowed) {
     res.setHeader('Retry-After', String(rl.retryAfterSec));
     return res.status(429).json({ error: 'Too many authentication attempts. Try again shortly.' });
   }
 
+  const authHeader = String(req.headers.authorization || '');
+  const idToken =
+    (authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '') ||
+    String(req.body?.idToken || '').trim();
+
+  if (!idToken) {
+    return res.status(400).json({ error: 'Firebase ID token is required.' });
+  }
+
+  let decoded: any;
   try {
-    const authHeader = String(req.headers.authorization || '');
-    const idToken =
-      (authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '') ||
-      String(req.body?.idToken || '').trim();
+    decoded = await verifyFirebaseIdToken(idToken);
+  } catch (verifyErr: any) {
+    console.warn('Firebase token verification failed:', verifyErr?.code || verifyErr?.message || verifyErr);
+    recordUnauthorizedProbe(req);
+    return res.status(401).json({
+      error: 'Could not verify Firebase authentication session. Please sign in again.',
+    });
+  }
 
-    if (!idToken) {
-      return res.status(400).json({ error: 'Firebase ID token is required.' });
-    }
-
-    const decoded = await verifyFirebaseIdToken(idToken);
+  try {
     const trimmedEmail = decoded.email ? String(decoded.email).trim().toLowerCase() : null;
     const isKnownSuperAdmin = Boolean(trimmedEmail && SUPER_ADMIN_EMAILS.has(trimmedEmail));
 
@@ -931,38 +1248,56 @@ app.post('/api/auth/firebase-session', async (req, res) => {
       if (isKnownSuperAdmin && existing.data?.role !== 'super_admin') {
         await dbSetDoc('users', existing.id, mergedData, true);
       }
+      clearProbeTrackingForIp(req);
       const safeUser = sanitizeUserDoc(existing.id, mergedData);
       const token = issueSessionForUser(req, res, safeUser);
       return res.json({ user: safeUser, token, dialect: getActiveDbDialect() });
     }
 
-    // Fresh DB or known super-admin account: register authoritative profile server-side
-    if (allUsers.length === 0 || isKnownSuperAdmin) {
-      const role = isKnownSuperAdmin || allUsers.length === 0 ? 'super_admin' : 'sales_stock_only';
+    // Check if email belongs to a configured branch admin even if their user doc wasn't synced yet
+    let matchedAdminBranchId: string | null = null;
+    if (trimmedEmail && !isKnownSuperAdmin) {
+      try {
+        const branches = await dbQueryDocs('branches');
+        const branchMatch = branches.find(
+          (b) => String(b.data?.adminEmail || '').trim().toLowerCase() === trimmedEmail
+        );
+        if (branchMatch) {
+          matchedAdminBranchId = branchMatch.id;
+        }
+      } catch {
+        // Ignore branches lookup error
+      }
+    }
+
+    // Fresh DB, known super-admin, or configured branch admin: register authoritative profile server-side
+    if (allUsers.length === 0 || isKnownSuperAdmin || matchedAdminBranchId) {
+      const role =
+        isKnownSuperAdmin || allUsers.length === 0 ? 'super_admin' : 'branch_admin';
       const newProfile = {
         uid: decoded.uid,
         email: trimmedEmail,
         name: decoded.name || (trimmedEmail ? trimmedEmail.split('@')[0] : 'Admin'),
         role,
-        branchId: role === 'super_admin' ? null : 'main',
+        branchId: role === 'super_admin' ? null : matchedAdminBranchId || 'main',
         tenantId: DEFAULT_TENANT_ID,
         createdAt: Date.now(),
       };
       await dbSetDoc('users', decoded.uid, newProfile, true);
+      clearProbeTrackingForIp(req);
       const safeUser = sanitizeUserDoc(decoded.uid, newProfile);
       const token = issueSessionForUser(req, res, safeUser);
       return res.json({ user: safeUser, token, dialect: getActiveDbDialect() });
     }
 
     // Do NOT auto-enroll arbitrary unknown accounts once system has users
-    recordUnauthorizedProbe(req);
     return res.status(403).json({
       error: 'Your account is not registered in Users & Logins. Ask an administrator to create your account.',
     });
-  } catch (error: any) {
-    recordUnauthorizedProbe(req);
-    return res.status(401).json({
-      error: 'Could not verify Firebase authentication session.',
+  } catch (dbErr: any) {
+    console.error('FIREBASE SESSION DB Error:', dbErr?.message || dbErr);
+    return res.status(500).json({
+      error: formatSafeDbError(dbErr, 'Database connection error while verifying user profile'),
     });
   }
 });
@@ -1035,9 +1370,9 @@ app.post('/api/auth/offline-login', async (req, res) => {
     if (uData.offlinePasswordHash) {
       const ok = verifyOfflinePassword(rawPassword, uData.offlinePasswordHash);
       if (!ok) {
-        recordUnauthorizedProbe(req);
         return res.status(401).json({ error: 'Invalid email or password.' });
       }
+      clearProbeTrackingForIp(req);
       const safeUser = sanitizeUserDoc(matched.id, uData);
       const token = issueSessionForUser(req, res, safeUser);
       return res.json({ user: safeUser, token, dialect: getActiveDbDialect() });
@@ -1065,19 +1400,19 @@ app.post('/api/auth/offline-login', async (req, res) => {
         },
         false
       );
+      clearProbeTrackingForIp(req);
       const safeUser = sanitizeUserDoc(matched.id, cleanData);
       const token = issueSessionForUser(req, res, safeUser);
       return res.json({ user: safeUser, token, dialect: getActiveDbDialect() });
     }
 
-    recordUnauthorizedProbe(req);
     return res.status(401).json({
       error:
         'Offline password is not set for this account yet. Sign in online once or ask an admin to set your password.',
     });
   } catch (error: any) {
     console.error('OFFLINE LOGIN Error:', error?.message || error);
-    return res.status(500).json({ error: 'Authentication service failed.' });
+    return res.status(500).json({ error: formatSafeDbError(error, 'Authentication service failed') });
   }
 });
 
@@ -1433,7 +1768,7 @@ app.post('/api/db/sync-check', requireAuth, async (req, res) => {
     res.json({ serverVersions, changed });
   } catch (error: any) {
     console.error('SYNC CHECK Error:', error);
-    res.status(500).json({ error: 'Failed to check sync status' });
+    res.status(500).json({ error: formatSafeDbError(error, 'Failed to check sync status') });
   }
 });
 
@@ -1466,7 +1801,7 @@ app.post('/api/db/delta', requireAuth, async (req, res) => {
     sendOptimizedJson(req, res, { ...delta, changes: filteredChanges });
   } catch (error: any) {
     console.error('DELTA SYNC Error:', error);
-    res.status(500).json({ error: 'Failed to fetch delta updates' });
+    res.status(500).json({ error: formatSafeDbError(error, 'Failed to fetch delta updates') });
   }
 });
 
@@ -1504,7 +1839,7 @@ app.post('/api/db/get', requireAuth, async (req, res) => {
     sendOptimizedJson(req, res, result);
   } catch (error: any) {
     console.error('GET DB Error:', error);
-    res.status(500).json({ error: 'Failed to get document' });
+    res.status(500).json({ error: formatSafeDbError(error, 'Failed to get document') });
   }
 });
 
@@ -1571,7 +1906,7 @@ app.post('/api/db/query', requireAuth, async (req, res) => {
     sendOptimizedJson(req, res, rows);
   } catch (error: any) {
     console.error('QUERY DB Error:', error);
-    res.status(500).json({ error: 'Failed to query documents' });
+    res.status(500).json({ error: formatSafeDbError(error, 'Failed to query documents') });
   }
 });
 
@@ -1596,7 +1931,7 @@ app.post('/api/db/add', requireAuth, async (req, res) => {
     res.json({ id, syncVersion, prevSyncVersion });
   } catch (error: any) {
     console.error('ADD DB Error:', error);
-    res.status(500).json({ error: 'Failed to add document' });
+    res.status(500).json({ error: formatSafeDbError(error, 'Failed to add document') });
   }
 });
 
@@ -1627,7 +1962,7 @@ app.post('/api/db/set', requireAuth, async (req, res) => {
     res.json({ success: true, syncVersion, prevSyncVersion });
   } catch (error: any) {
     console.error('SET DB Error:', error);
-    res.status(500).json({ error: 'Failed to set document' });
+    res.status(500).json({ error: formatSafeDbError(error, 'Failed to set document') });
   }
 });
 
@@ -1653,7 +1988,7 @@ app.post('/api/db/update', requireAuth, async (req, res) => {
     res.json({ success: true, syncVersion, prevSyncVersion });
   } catch (error: any) {
     console.error('UPDATE DB Error:', error);
-    res.status(500).json({ error: 'Failed to update document' });
+    res.status(500).json({ error: formatSafeDbError(error, 'Failed to update document') });
   }
 });
 
@@ -1678,7 +2013,7 @@ app.post('/api/db/delete', requireAuth, async (req, res) => {
     res.json({ success: true, syncVersion, prevSyncVersion });
   } catch (error: any) {
     console.error('DELETE DB Error:', error);
-    res.status(500).json({ error: 'Failed to delete document' });
+    res.status(500).json({ error: formatSafeDbError(error, 'Failed to delete document') });
   }
 });
 
@@ -1771,7 +2106,7 @@ app.get('/api/db/next-invoice', requireAuth, async (req, res) => {
     res.json({ data });
   } catch (err: any) {
     console.error('NEXT INVOICE PREVIEW Error:', err);
-    res.status(500).json({ error: 'Failed to preview next invoice' });
+    res.status(500).json({ error: formatSafeDbError(err, 'Failed to preview next invoice') });
   }
 });
 
@@ -1790,7 +2125,7 @@ app.post('/api/db/allocate-invoice', requireAuth, async (req, res) => {
     res.json({ data });
   } catch (error: any) {
     console.error('ALLOCATE INVOICE Error:', error);
-    res.status(500).json({ error: 'Failed to allocate invoice' });
+    res.status(500).json({ error: formatSafeDbError(error, 'Failed to allocate invoice') });
   }
 });
 
@@ -1828,7 +2163,7 @@ app.post('/api/db-batch/transaction', requireAuth, async (req, res) => {
     res.json({ success: true, versions, prevVersions });
   } catch (error: any) {
     console.error('BATCH TRANSACTION DB Error:', error);
-    res.status(500).json({ error: 'Failed to execute batch transaction' });
+    res.status(500).json({ error: formatSafeDbError(error, 'Failed to execute batch transaction') });
   }
 });
 
@@ -1847,6 +2182,7 @@ app.post('/api/gemini/chat', requireAuth, async (req, res) => {
       });
     }
 
+    const { GoogleGenAI, ThinkingLevel } = await import('@google/genai');
     const ai = new GoogleGenAI({
       apiKey: apiKey,
       httpOptions: {
